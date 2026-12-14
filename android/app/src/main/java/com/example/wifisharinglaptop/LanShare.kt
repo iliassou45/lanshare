@@ -1,0 +1,720 @@
+package com.example.wifisharinglaptop
+
+import android.content.ContentUris
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.util.Size
+import android.content.Context
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
+import kotlin.concurrent.thread
+
+/**
+ * Android side of LanShare. Speaks the same protocol as lanshare.py on the laptops:
+ *  - discovery: UDP JSON "hello" broadcast on port 41818 every 2 s, peers answer directly
+ *  - transfer:  HTTP PUT /upload?name=..&from=.. with the raw file as the body, on TCP 41817
+ *  - GET /hello for adding a device by IP
+ *  - asking first: POST /offer?from=.. with {"files":[{name,size}]}; the receiver holds the request until
+ *    its user taps Accept (200) or Decline (403), or OFFER_WAIT_MS passes (408). Older receivers answer 404.
+ */
+const val APP = "lanshare/1"
+const val HTTP_PORT = 41817
+const val DISCOVERY_PORT = 41818
+private const val PEER_TIMEOUT_MS = 8_000L
+private const val BUF = 256 * 1024
+private const val OFFER_WAIT_MS = 90_000L
+private const val APPROVE_MS = 300_000L
+private const val OFFER_CHANNEL = "offers"
+
+/** Someone wants to send this phone files; shown as an Accept / Decline dialog. */
+data class Offer(val id: String, val ip: String, val from: String, val files: List<Pair<String, Long>>, val created: Long) {
+    val total: Long get() = files.sumOf { maxOf(it.second, 0L) }
+}
+
+/** Files picked on this phone, waiting for "Send to X?" to be confirmed. */
+data class PendingSend(val uris: List<Uri>, val peer: Peer, val names: List<String>, val total: Long)
+
+/** device is "laptop", "phone", or "unknown" (older LanShare versions don't say). */
+data class Peer(val id: String, val name: String, val ip: String, val port: Int, val lastSeen: Long, val device: String = "unknown")
+
+data class Transfer(
+    val key: String,
+    val name: String,
+    val other: String,
+    val incoming: Boolean,
+    val done: Long,
+    val total: Long,
+    val startedAt: Long,
+    val status: Status,
+    val error: String? = null,
+    /** extra status text while waiting, e.g. "waiting for OMEN new to accept" */
+    val note: String? = null,
+    /** content:// address of the file (the saved copy for received files, the original for sent ones) */
+    val uri: String? = null,
+) {
+    enum class Status { WAITING, RUNNING, DONE, FAILED }
+    val fraction: Float get() = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+    val bytesPerSec: Double get() {
+        val secs = (System.currentTimeMillis() - startedAt) / 1000.0
+        return if (secs > 0.2) done / secs else 0.0
+    }
+}
+
+class LanShare(private val context: Context) {
+    val id: String = UUID.randomUUID().toString().replace("-", "").take(12)
+    val name: String = deviceName()
+    var port by mutableStateOf(HTTP_PORT)
+        private set
+    var myIp by mutableStateOf("")
+        private set
+    var receiving by mutableStateOf(true)
+    private val prefs = context.getSharedPreferences("lanshare", Context.MODE_PRIVATE)
+    /** When on, LanShare laptops on this Wi-Fi may list and download this phone's photos, videos and received files. */
+    var browsable by mutableStateOf(prefs.getBoolean("browsable", false))
+        private set
+    fun updateBrowsable(on: Boolean) { browsable = on; prefs.edit().putBoolean("browsable", on).apply() }
+    var selectedPeer by mutableStateOf<String?>(null)
+    val peers = mutableStateMapOf<String, Peer>()
+    val transfers = mutableStateListOf<Transfer>()
+    /** Incoming offers waiting for the user's answer (first one is shown). */
+    val offers = mutableStateListOf<Offer>()
+    var pendingSend by mutableStateOf<PendingSend?>(null)
+        private set
+    /** Set by MainActivity: when false, an incoming offer also posts a notification. */
+    @Volatile var inForeground = false
+    private val answers = ConcurrentHashMap<String, Pair<CountDownLatch, BooleanArray>>()
+    private val approved = ConcurrentHashMap<String, Long>()
+
+    private val main = Handler(Looper.getMainLooper())
+    private val sender = Executors.newSingleThreadExecutor()
+    private val manual = mutableSetOf<Pair<String, Int>>()
+    @Volatile private var running = false
+    private var server: ServerSocket? = null
+    private var udp: DatagramSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private val historyFile = File(context.filesDir, "history.json")
+
+    init { loadHistory() }
+
+    private fun ui(block: () -> Unit) = main.post(block)
+
+    // ------------------------------------------------------------------ lifecycle
+    fun start() {
+        if (running) return
+        running = true
+        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        multicastLock = wifi.createMulticastLock("lanshare").apply { setReferenceCounted(false); acquire() }
+        thread(name = "lanshare-http", isDaemon = true) { serve() }
+        thread(name = "lanshare-udp", isDaemon = true) { listen() }
+        thread(name = "lanshare-announce", isDaemon = true) { announce() }
+    }
+
+    fun stop() {
+        running = false
+        runCatching { server?.close() }
+        runCatching { udp?.close() }
+        runCatching { multicastLock?.release() }
+    }
+
+    // ------------------------------------------------------------------ discovery
+    private fun hello(kind: String) = JSONObject()
+        .put("app", APP).put("kind", kind).put("id", id).put("name", name).put("port", port).put("device", "phone")
+        .toString().toByteArray()
+
+    private fun listen() {
+        val sock = try {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                bind(InetSocketAddress(DISCOVERY_PORT))
+            }
+        } catch (e: IOException) {
+            return
+        }
+        udp = sock
+        val buf = ByteArray(4096)
+        while (running) {
+            val pkt = DatagramPacket(buf, buf.size)
+            try {
+                sock.receive(pkt)
+                val msg = JSONObject(String(pkt.data, 0, pkt.length))
+                if (msg.optString("app") != APP || msg.optString("id") == id) continue
+                val ip = pkt.address.hostAddress ?: continue
+                addPeer(msg.getString("id"), msg.optString("name", "?"), ip, msg.optInt("port", HTTP_PORT), msg.optString("device"))
+                if (msg.optString("kind") == "hello") {
+                    val reply = hello("reply")
+                    sock.send(DatagramPacket(reply, reply.size, pkt.address, DISCOVERY_PORT))
+                }
+            } catch (e: Exception) {
+                if (!running) return
+            }
+        }
+    }
+
+    private fun announce() {
+        while (running) {
+            val ips = localIpv4()
+            ui { myIp = ips.firstOrNull()?.first?.hostAddress ?: "" }
+            val targets = mutableSetOf<InetAddress>(InetAddress.getByName("255.255.255.255"))
+            ips.mapNotNullTo(targets) { it.second }
+            val data = hello("hello")
+            udp?.let { s ->
+                for (t in targets) runCatching { s.send(DatagramPacket(data, data.size, t, DISCOVERY_PORT)) }
+            }
+            synchronized(manual) { manual.toList() }.forEach { (ip, p) -> probe(ip, p) }
+            val now = System.currentTimeMillis()
+            ui {
+                peers.keys.filter { now - (peers[it]?.lastSeen ?: 0) > PEER_TIMEOUT_MS }.forEach { peers.remove(it) }
+                if (selectedPeer != null && selectedPeer !in peers) selectedPeer = null
+                if (selectedPeer == null && peers.size == 1) selectedPeer = peers.keys.first()
+            }
+            Thread.sleep(2000)
+        }
+    }
+
+    /** (address, broadcast address) for every IPv4 interface that is up: Wi-Fi, hotspot, etc. */
+    private fun localIpv4(): List<Pair<InetAddress, InetAddress?>> = try {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.interfaceAddresses }
+            .filter { it.address is Inet4Address }
+            .map { it.address to it.broadcast }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    private fun addPeer(pid: String, pname: String, ip: String, pport: Int, device: String = "") = ui {
+        val kind = if (device == "laptop" || device == "phone") device else "unknown"
+        peers[pid] = Peer(pid, pname, ip, pport, System.currentTimeMillis(), kind)
+        if (selectedPeer == null && peers.size == 1) selectedPeer = pid
+    }
+
+    fun addManual(input: String) {
+        val text = input.trim()
+        if (text.isEmpty()) return
+        val ip = text.substringBefore(":")
+        val p = text.substringAfter(":", "").toIntOrNull() ?: HTTP_PORT
+        synchronized(manual) { manual.add(ip to p) }
+        thread(isDaemon = true) { probe(ip, p) }
+    }
+
+    private fun probe(ip: String, p: Int) {
+        try {
+            val c = URL("http://$ip:$p/hello").openConnection() as HttpURLConnection
+            c.connectTimeout = 2000
+            c.readTimeout = 2000
+            val info = JSONObject(c.inputStream.bufferedReader().readText())
+            c.disconnect()
+            if (info.optString("app") == APP && info.optString("id") != id) addPeer(info.getString("id"), info.optString("name", ip), ip, p, info.optString("device"))
+        } catch (_: Exception) {
+        }
+    }
+
+    // ------------------------------------------------------------------ receiving
+    private fun serve() {
+        val candidates = listOf(HTTP_PORT) + (HTTP_PORT + 2 until HTTP_PORT + 40 step 2) + 0
+        val ss = candidates.firstNotNullOfOrNull { p -> runCatching { ServerSocket(p) }.getOrNull() } ?: return
+        server = ss
+        ui { port = ss.localPort }
+        while (running) {
+            val s = try { ss.accept() } catch (e: IOException) { return }
+            thread(isDaemon = true) { runCatching { handle(s) }; runCatching { s.close() } }
+        }
+    }
+
+    private fun readLine(input: InputStream): String? {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (out.size() == 0) null else out.toString("UTF-8")
+            if (b == '\n'.code) return out.toString("UTF-8").trimEnd('\r')
+            out.write(b)
+            if (out.size() > 16 * 1024) return null
+        }
+    }
+
+    private fun respond(s: Socket, code: Int, body: JSONObject) {
+        val bytes = body.toString().toByteArray()
+        val reason = when (code) { 200 -> "OK"; 403 -> "Forbidden"; 404 -> "Not Found"; 500 -> "Server Error"; else -> "Bad Request" }
+        val head = "HTTP/1.1 $code $reason\r\nContent-Type: application/json\r\n" +
+            "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        s.getOutputStream().apply { write(head.toByteArray()); write(bytes); flush() }
+    }
+
+    private fun handle(s: Socket) {
+        s.soTimeout = 120_000
+        val input = BufferedInputStream(s.getInputStream(), BUF)
+        val request = readLine(input) ?: return
+        val headers = mutableMapOf<String, String>()
+        while (true) {
+            val line = readLine(input) ?: return
+            if (line.isEmpty()) break
+            val i = line.indexOf(':')
+            if (i > 0) headers[line.substring(0, i).trim().lowercase()] = line.substring(i + 1).trim()
+        }
+        val parts = request.split(" ")
+        if (parts.size < 2) return
+        val method = parts[0]
+        val path = parts[1].substringBefore("?")
+        val query = parts[1].substringAfter("?", "").split("&").filter { it.contains("=") }.associate {
+            URLDecoder.decode(it.substringBefore("="), "UTF-8") to URLDecoder.decode(it.substringAfter("="), "UTF-8")
+        }
+        when {
+            path == "/hello" -> respond(s, 200, JSONObject().put("app", APP).put("id", id).put("name", name).put("device", "phone"))
+            path == "/upload" && (method == "PUT" || method == "POST") -> receive(s, input, headers, query)
+            path == "/offer" && method == "POST" -> receiveOffer(s, input, headers, query)
+            path.startsWith("/browse/") && method == "GET" -> browse(s, path, query)
+            else -> respond(s, 404, JSONObject().put("error", "not found"))
+        }
+    }
+
+    private fun receive(s: Socket, input: InputStream, headers: Map<String, String>, q: Map<String, String>) {
+        if (!receiving) return respond(s, 403, JSONObject().put("error", "receiving is turned off"))
+        val length = headers["content-length"]?.toLongOrNull()
+            ?: return respond(s, 400, JSONObject().put("error", "missing length"))
+        val fileName = safeName(q["name"] ?: "file")
+        val from = (q["from"] ?: s.inetAddress.hostAddress ?: "?").take(64)
+        val ip = s.inetAddress.hostAddress ?: "?"
+        if ((approved[ip] ?: 0L) < System.currentTimeMillis()) {   // older sender that didn't ask first
+            if (askUser(ip, from, listOf(fileName to length)) != true)
+                return respond(s, 403, JSONObject().put("error", "$name did not accept the files"))
+        }
+        approved[ip] = System.currentTimeMillis() + APPROVE_MS
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.RELATIVE_PATH, "Download/LanShare")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: return respond(s, 400, JSONObject().put("error", "cannot create file"))
+        val key = UUID.randomUUID().toString()
+        val start = System.currentTimeMillis()
+        ui { transfers.add(0, Transfer(key, fileName, from, true, 0, length, start, Transfer.Status.RUNNING, uri = uri.toString())) }
+        var got = 0L
+        var lastUi = 0L
+        try {
+            resolver.openOutputStream(uri)!!.use { out ->
+                val buf = ByteArray(BUF)
+                while (got < length) {
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), length - got).toInt())
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    got += n
+                    val now = System.currentTimeMillis()
+                    if (now - lastUi > 200) { lastUi = now; val g = got; update(key) { it.copy(done = g) } }
+                }
+            }
+        } catch (_: IOException) {
+        }
+        if (got != length) {
+            runCatching { resolver.delete(uri, null, null) }
+            update(key) { it.copy(done = got, status = Transfer.Status.FAILED, error = "connection lost") }
+            return runCatching { respond(s, 400, JSONObject().put("error", "incomplete")) }.let { }
+        }
+        resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        update(key) { it.copy(done = length, status = Transfer.Status.DONE) }
+        respond(s, 200, JSONObject().put("ok", true).put("saved_as", fileName))
+    }
+
+    // ------------------------------------------------------------------ asking before receiving
+    private fun receiveOffer(s: Socket, input: InputStream, headers: Map<String, String>, q: Map<String, String>) {
+        val length = (headers["content-length"]?.toIntOrNull() ?: 0).coerceIn(0, 1 shl 20)
+        val buf = ByteArray(length)
+        var got = 0
+        while (got < length) { val n = input.read(buf, got, length - got); if (n < 0) break; got += n }
+        val files = runCatching {
+            val arr = JSONObject(String(buf, 0, got)).optJSONArray("files") ?: JSONArray()
+            (0 until minOf(arr.length(), 10_000)).map { i ->
+                val o = arr.getJSONObject(i); o.optString("name", "file").take(200) to o.optLong("size", -1L)
+            }
+        }.getOrElse { return respond(s, 400, JSONObject().put("error", "bad offer")) }
+        if (!receiving) return respond(s, 403, JSONObject().put("error", "receiving is turned off"))
+        val from = (q["from"] ?: s.inetAddress.hostAddress ?: "?").take(64)
+        when (askUser(s.inetAddress.hostAddress ?: "?", from, files.ifEmpty { listOf("files" to -1L) })) {
+            true -> respond(s, 200, JSONObject().put("ok", true))
+            false -> respond(s, 403, JSONObject().put("error", "$name declined"))
+            null -> respond(s, 408, JSONObject().put("error", "no answer from $name"))
+        }
+    }
+
+    /** Show Accept / Decline and wait for it. true = accepted, false = declined, null = no answer. */
+    private fun askUser(ip: String, from: String, files: List<Pair<String, Long>>): Boolean? {
+        val offer = Offer(UUID.randomUUID().toString().take(12), ip, from, files, System.currentTimeMillis())
+        val latch = CountDownLatch(1)
+        val result = BooleanArray(1)
+        answers[offer.id] = latch to result
+        ui { offers.add(offer) }
+        if (!inForeground) notifyOffer(offer)
+        val answered = latch.await(OFFER_WAIT_MS, TimeUnit.MILLISECONDS)
+        answers.remove(offer.id)
+        ui { offers.removeAll { it.id == offer.id } }
+        cancelOfferNotification()
+        if (answered && result[0]) approved[ip] = System.currentTimeMillis() + APPROVE_MS
+        return if (answered) result[0] else null
+    }
+
+    fun answerOffer(id: String, accept: Boolean) {
+        offers.removeAll { it.id == id }
+        answers[id]?.let { (latch, result) -> result[0] = accept; latch.countDown() }
+    }
+
+    private fun notifyOffer(o: Offer) {
+        runCatching {
+            val nm = androidx.core.app.NotificationManagerCompat.from(context)
+            if (Build.VERSION.SDK_INT >= 26) {
+                val ch = android.app.NotificationChannel(OFFER_CHANNEL, "Incoming files", android.app.NotificationManager.IMPORTANCE_HIGH)
+                (context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager).createNotificationChannel(ch)
+            }
+            // Same as tapping the app icon: brings the running LanShare back, where the dialog is waiting.
+            val open = android.content.Intent(context, MainActivity::class.java)
+                .setAction(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            val pi = android.app.PendingIntent.getActivity(context, 0, open,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
+            val n = o.files.size
+            val note = androidx.core.app.NotificationCompat.Builder(context, OFFER_CHANNEL)
+                .setSmallIcon(R.drawable.ic_device_phone)
+                .setContentTitle("${o.from} wants to send you $n file${if (n == 1) "" else "s"}")
+                .setContentText("Tap to accept or decline")
+                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                .setCategory(androidx.core.app.NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            nm.notify(1, note)
+        }
+    }
+
+    private fun cancelOfferNotification() {
+        runCatching { androidx.core.app.NotificationManagerCompat.from(context).cancel(1) }
+    }
+
+    // ------------------------------------------------------------------ browsing (laptop looks at this phone)
+    private fun collection(kind: String?): Uri? = when (kind) {
+        "images" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        "videos" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        "received" -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        else -> null
+    }
+
+    private fun browse(s: Socket, path: String, q: Map<String, String>) {
+        if (!browsable) return respond(s, 403, JSONObject().put("error",
+            "Browsing is off. On the phone, open LanShare and turn on \"Let laptops browse this phone\"."))
+        // Only LanShare devices this phone has discovered may browse.
+        val ip = s.inetAddress.hostAddress
+        if (peers.values.none { it.ip == ip }) return respond(s, 403, JSONObject().put("error", "unknown device"))
+        val kind = q["kind"]
+        val base = collection(kind) ?: return respond(s, 404, JSONObject().put("error", "unknown kind"))
+        // Received files live in Downloads/LanShare; only list those, not the whole Downloads folder.
+        val sel = if (kind == "received") "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?" else null
+        val args = if (kind == "received") arrayOf("Download/LanShare%") else null
+        try {
+            when (path) {
+                "/browse/list" -> {
+                    val offset = q["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val limit = (q["limit"]?.toIntOrNull() ?: 60).coerceIn(1, 200)
+                    val cols = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
+                        MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.MIME_TYPE)
+                    val items = JSONArray()
+                    var total = 0
+                    context.contentResolver.query(base, cols, sel, args, "${MediaStore.MediaColumns.DATE_MODIFIED} DESC")?.use { c ->
+                        total = c.count
+                        if (c.moveToPosition(offset)) {
+                            do {
+                                items.put(JSONObject().put("id", c.getLong(0)).put("name", c.getString(1) ?: "file")
+                                    .put("size", c.getLong(2)).put("date", c.getLong(3))
+                                    .put("mime", c.getString(4) ?: "application/octet-stream"))
+                            } while (items.length() < limit && c.moveToNext())
+                        }
+                    }
+                    respond(s, 200, JSONObject().put("items", items).put("total", total))
+                }
+                "/browse/thumb" -> {
+                    val id = q["id"]?.toLongOrNull() ?: return respond(s, 400, JSONObject().put("error", "bad id"))
+                    val bmp = context.contentResolver.loadThumbnail(ContentUris.withAppendedId(base, id), Size(320, 320), null)
+                    val out = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                    sendBytes(s, "image/jpeg", out.toByteArray())
+                }
+                "/browse/file" -> {
+                    val id = q["id"]?.toLongOrNull() ?: return respond(s, 400, JSONObject().put("error", "bad id"))
+                    val uri = ContentUris.withAppendedId(base, id)
+                    var fname = "file"
+                    var mime = "application/octet-stream"
+                    context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) { fname = c.getString(0) ?: fname; mime = c.getString(1) ?: mime }
+                    }
+                    val size = context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+                    val disp = if (q["dl"] == "1") "attachment" else "inline"
+                    val safe = fname.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+                    val head = StringBuilder("HTTP/1.1 200 OK\r\nContent-Type: $mime\r\n")
+                    if (size >= 0) head.append("Content-Length: $size\r\n")
+                    head.append("Content-Disposition: $disp; filename=\"$safe\"; filename*=UTF-8''${URLEncoder.encode(fname, "UTF-8").replace("+", "%20")}\r\n")
+                    head.append("Connection: close\r\n\r\n")
+                    val os = s.getOutputStream()
+                    os.write(head.toString().toByteArray())
+                    context.contentResolver.openInputStream(uri)!!.use { it.copyTo(os, BUF) }
+                    os.flush()
+                }
+                else -> respond(s, 404, JSONObject().put("error", "not found"))
+            }
+        } catch (e: SecurityException) {
+            respond(s, 403, JSONObject().put("error", "The phone hasn't given LanShare permission to read photos and videos. Turn the browse switch off and on again on the phone and tap Allow."))
+        } catch (e: Exception) {
+            runCatching { respond(s, 500, JSONObject().put("error", e.message ?: "error")) }
+        }
+    }
+
+    private fun sendBytes(s: Socket, type: String, bytes: ByteArray) {
+        val head = "HTTP/1.1 200 OK\r\nContent-Type: $type\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        s.getOutputStream().apply { write(head.toByteArray()); write(bytes); flush() }
+    }
+
+    // ------------------------------------------------------------------ sending
+    /** Files were picked: ask "Send N files to X?" first (see confirmSend). */
+    fun send(uris: List<Uri>) {
+        val peer = peers[selectedPeer ?: return] ?: return
+        // Keep read access to documents picked with "Files" so they can be opened from history later.
+        uris.forEach { runCatching { context.contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
+        val info = uris.map { describe(it) }
+        pendingSend = PendingSend(uris, peer, info.map { it.first }, info.sumOf { maxOf(it.second, 0L) })
+    }
+
+    fun cancelSend() { pendingSend = null }
+
+    fun confirmSend() {
+        val p = pendingSend ?: return
+        pendingSend = null
+        val peer = peers[p.peer.id] ?: p.peer
+        val jobs = p.uris.map { uri ->
+            val (fname, size) = describe(uri)
+            val key = UUID.randomUUID().toString()
+            transfers.add(0, Transfer(key, fname, peer.name, false, 0, size, System.currentTimeMillis(), Transfer.Status.WAITING,
+                uri = uri.toString(), note = "waiting for ${peer.name} to accept"))
+            Triple(key, uri, fname to size)
+        }
+        sender.execute {
+            val refused = offer(peer, jobs.map { it.third })
+            for ((key, uri, fs) in jobs) {
+                if (refused != null) update(key) { it.copy(status = Transfer.Status.FAILED, error = refused, note = null) }
+                else { update(key) { it.copy(note = null) }; sendOne(key, uri, fs.first, fs.second, peer) }
+            }
+        }
+    }
+
+    /** Ask the receiver to accept these files. null = go ahead, otherwise the reason it won't take them. */
+    private fun offer(peer: Peer, files: List<Pair<String, Long>>): String? = try {
+        val body = JSONObject().put("files", JSONArray().apply {
+            files.forEach { (n, sz) -> put(JSONObject().put("name", n).put("size", sz)) }
+        }).toString().toByteArray()
+        val c = URL("http://${peer.ip}:${peer.port}/offer?from=" + URLEncoder.encode(name, "UTF-8")).openConnection() as HttpURLConnection
+        c.requestMethod = "POST"
+        c.doOutput = true
+        c.connectTimeout = 5000
+        c.readTimeout = (OFFER_WAIT_MS + 15_000).toInt()
+        c.setFixedLengthStreamingMode(body.size)
+        c.setRequestProperty("Content-Type", "application/json")
+        c.outputStream.use { it.write(body) }
+        val code = c.responseCode
+        val text = runCatching { (if (code == 200) c.inputStream else c.errorStream).bufferedReader().readText() }.getOrDefault("")
+        c.disconnect()
+        val error = runCatching { JSONObject(text).optString("error") }.getOrNull()?.ifEmpty { null }
+        when {
+            code == 200 -> null
+            // older LanShare that doesn't ask (phone answers 404, laptop 403 "forbidden"): just send
+            code == 404 || (code == 403 && error == "forbidden") -> null
+            else -> error ?: "not accepted ($code)"
+        }
+    } catch (e: Exception) {
+        "could not reach ${peer.name}: ${e.message ?: "error"}"
+    }
+
+    private fun describe(uri: Uri): Pair<String, Long> {
+        var n = "file"
+        var size = -1L
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val si = c.getColumnIndex(OpenableColumns.SIZE)
+                if (ni >= 0) n = c.getString(ni) ?: n
+                if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+            }
+        }
+        return n to size
+    }
+
+    private fun sendOne(key: String, uri: Uri, fname: String, knownSize: Long, peer: Peer) {
+        var temp: File? = null
+        try {
+            // Don't trust the size the gallery reports: after editing a photo (e.g. Samsung's editor)
+            // the media database keeps the old size. Ask the real file for its length instead.
+            var size = runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+            }.getOrDefault(-1L)
+            var source: () -> InputStream = { context.contentResolver.openInputStream(uri)!! }
+            if (size < 0) { // still unknown: copy to cache first, the protocol needs Content-Length
+                val t = File.createTempFile("lanshare", null, context.cacheDir)
+                temp = t
+                source().use { i -> t.outputStream().use { o -> i.copyTo(o) } }
+                size = t.length()
+                source = { t.inputStream() }
+            }
+            val start = System.currentTimeMillis()
+            update(key) { it.copy(total = size, startedAt = start, status = Transfer.Status.RUNNING) }
+            val qs = "name=" + URLEncoder.encode(fname, "UTF-8") + "&from=" + URLEncoder.encode(name, "UTF-8")
+            val c = URL("http://${peer.ip}:${peer.port}/upload?$qs").openConnection() as HttpURLConnection
+            c.requestMethod = "PUT"
+            c.doOutput = true
+            c.connectTimeout = 5000
+            c.readTimeout = 120_000
+            c.setFixedLengthStreamingMode(size)
+            c.setRequestProperty("Content-Type", "application/octet-stream")
+            var sent = 0L
+            var lastUi = 0L
+            source().use { input ->
+                c.outputStream.use { out ->
+                    val buf = ByteArray(BUF)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        sent += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi > 200) { lastUi = now; val s = sent; update(key) { it.copy(done = s) } }
+                    }
+                }
+            }
+            val code = c.responseCode
+            val body = runCatching { (if (code == 200) c.inputStream else c.errorStream).bufferedReader().readText() }.getOrDefault("")
+            c.disconnect()
+            if (code == 200) update(key) { it.copy(done = size, status = Transfer.Status.DONE) }
+            else update(key) {
+                it.copy(status = Transfer.Status.FAILED,
+                    error = runCatching { JSONObject(body).optString("error") }.getOrNull() ?: "refused ($code)")
+            }
+        } catch (e: Exception) {
+            update(key) { it.copy(status = Transfer.Status.FAILED, error = e.message ?: "failed") }
+        } finally {
+            temp?.delete()
+        }
+    }
+
+    private fun update(key: String, change: (Transfer) -> Transfer) = ui {
+        val i = transfers.indexOfFirst { it.key == key }
+        if (i >= 0) {
+            val t = change(transfers[i])
+            transfers[i] = t
+            if (t.status == Transfer.Status.DONE || t.status == Transfer.Status.FAILED) saveHistory()
+        }
+    }
+
+    // ------------------------------------------------------------------ history
+    /** Remove every finished or failed transfer from the list and from storage. */
+    fun clearHistory() {
+        transfers.removeAll { it.status == Transfer.Status.DONE || it.status == Transfer.Status.FAILED }
+        saveHistory()
+    }
+
+    private fun saveHistory() {
+        val arr = JSONArray()
+        transfers.filter { it.status == Transfer.Status.DONE || it.status == Transfer.Status.FAILED }
+            .take(500)
+            .forEach { t ->
+                arr.put(JSONObject().put("key", t.key).put("name", t.name).put("other", t.other)
+                    .put("incoming", t.incoming).put("done", t.done).put("total", t.total)
+                    .put("startedAt", t.startedAt).put("status", t.status.name).put("error", t.error ?: "").put("uri", t.uri ?: ""))
+            }
+        val text = arr.toString()
+        thread(isDaemon = true) {
+            runCatching {
+                val tmp = File(historyFile.path + ".tmp")
+                tmp.writeText(text)
+                tmp.renameTo(historyFile)
+            }
+        }
+    }
+
+    private fun loadHistory() {
+        val arr = runCatching { JSONArray(historyFile.readText()) }.getOrNull() ?: return
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            transfers.add(Transfer(
+                key = o.optString("key", UUID.randomUUID().toString()),
+                name = o.optString("name"),
+                other = o.optString("other"),
+                incoming = o.optBoolean("incoming"),
+                done = o.optLong("done"),
+                total = o.optLong("total"),
+                startedAt = o.optLong("startedAt"),
+                status = runCatching { Transfer.Status.valueOf(o.optString("status")) }.getOrDefault(Transfer.Status.FAILED),
+                error = o.optString("error").ifEmpty { null },
+                uri = o.optString("uri").ifEmpty { null },
+            ))
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
+    /** MIME type of a finished transfer's file, e.g. "image/jpeg", "video/mp4", "application/vnd.android.package-archive". */
+    fun mimeOf(t: Transfer): String {
+        val fromResolver = t.uri?.let { runCatching { context.contentResolver.getType(Uri.parse(it)) }.getOrNull() }
+        if (!fromResolver.isNullOrBlank() && fromResolver != "application/octet-stream") return fromResolver
+        val ext = t.name.substringAfterLast('.', "").lowercase()
+        return android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: if (ext == "apk") "application/vnd.android.package-archive" else (fromResolver ?: "*/*")
+    }
+
+    private fun deviceName(): String {
+        val n = runCatching { Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME) }.getOrNull()
+        return if (!n.isNullOrBlank()) n else "${Build.MANUFACTURER} ${Build.MODEL}"
+    }
+
+    private fun safeName(raw: String): String {
+        val base = raw.replace('\\', '/').substringAfterLast('/').trim().trimStart('.')
+        val clean = base.filter { it.code >= 32 && it !in "<>:\"|?*" }
+        return clean.ifEmpty { "file" }
+    }
+}
+
+fun humanSize(n: Double): String {
+    val units = listOf("B", "KB", "MB", "GB", "TB")
+    var v = n
+    var i = 0
+    while (v >= 1024 && i < units.size - 1) { v /= 1024; i++ }
+    return if (i == 0) "${v.toLong()} B" else String.format("%.1f %s", v, units[i])
+}
