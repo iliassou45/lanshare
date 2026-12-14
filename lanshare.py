@@ -30,7 +30,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.1.0"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.2.0"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -91,16 +91,44 @@ OFFER_WAIT = 90          # seconds to wait for the user
 APPROVE_SECS = 300       # after Accept, uploads from that IP go through for this long (renewed per file)
 OFFERS = {}              # offer id -> {id, ip, from, files, created, event, decision}
 APPROVED = {}            # ip -> time until which uploads are allowed
+BATCH_DIRS = {}          # (ip, batch, top folder) -> folder created for that transfer
+
+
+# ---- trusted devices: once you tick "Always accept", that device's files come in without asking.
+# A laptop is known by its id (kept in settings.json); senders that send no id (phones, older
+# laptops) are known by name + IP. Fine for a home network: it is not cryptographic pairing.
+def trust_key(ip, sender, sid):
+    return "id:" + sid if sid else f"name:{sender}@{ip}"
+
+
+def trusted_devices():
+    t = load_settings().get("trusted")
+    return t if isinstance(t, dict) else {}
+
+
+def set_trusted(key, info):
+    t = trusted_devices()
+    if info is None:
+        t.pop(key, None)
+    else:
+        t[key] = info
+    save_settings(trusted=t)
 LAST_UI = [0.0]          # last time the browser page polled /api/state
 
 
-def ask_user(ip, sender, files):
+def ask_user(ip, sender, files, key=None):
     """Show an Accept/Decline prompt and wait. True = accepted, False = declined, None = no answer."""
+    if key and key in trusted_devices():       # trusted: no prompt
+        with LOCK:
+            APPROVED[ip] = time.time() + APPROVE_SECS
+        print(f"  ok {sender} ({ip}) is trusted: accepting {len(files)} file(s)")
+        return True
     with LOCK:
         offer = next((o for o in OFFERS.values() if o["ip"] == ip and o["decision"] is None), None)
         if offer is None:
             offer = {"id": uuid.uuid4().hex[:12], "ip": ip, "from": sender, "files": list(files),
-                     "created": time.time(), "event": threading.Event(), "decision": None, "waiting": 0}
+                     "created": time.time(), "event": threading.Event(), "decision": None, "waiting": 0,
+                     "key": key}
             OFFERS[offer["id"]] = offer
             no_page = time.time() - LAST_UI[0] > 3
         else:                                  # same sender asked again while the prompt is up
@@ -230,6 +258,61 @@ def safe_name(raw):
     return name or "file"
 
 
+def safe_parts(raw):
+    """'Trip/day 1/a.jpg' -> ['Trip', 'day 1', 'a.jpg'], with '..', drive letters and odd characters removed."""
+    parts = []
+    for piece in str(raw).replace("\\", "/").split("/"):
+        piece = "".join(ch for ch in piece if ch not in '<>:"|?*\x00' and ord(ch) >= 32).strip().strip(".").strip()
+        if piece:
+            parts.append(piece[:120])
+    parts = parts[-12:]                         # keep paths a sane depth
+    return parts or ["file"]
+
+
+def unique_dir(parent, name):
+    path, n = os.path.join(parent, name), 1
+    while os.path.exists(path):
+        path = os.path.join(parent, f"{name} ({n})")
+        n += 1
+    os.makedirs(path)
+    return path
+
+
+def summarize(files):
+    """Folders first (with how many files and bytes), then loose files: for the Accept prompt."""
+    groups, loose = {}, []
+    for f in files:
+        parts = safe_parts(f.get("name", "file"))
+        size = max(int(f.get("size") or 0), 0)
+        if len(parts) > 1:
+            g = groups.setdefault(parts[0], {"name": parts[0], "folder": True, "count": 0, "size": 0})
+            g["count"] += 1
+            g["size"] += size
+        else:
+            loose.append({"name": parts[0], "folder": False, "count": 1, "size": size})
+    return list(groups.values()) + loose
+
+
+def group_received(entries, limit):
+    """Received list for the page: the files of one received folder become one row."""
+    out = []
+    for r in entries:
+        last = out[-1] if out else None
+        if r.get("folder_path") and last and last.get("folder_path") == r["folder_path"]:
+            last["count"] += 1
+            last["size"] += r["size"]
+            continue
+        if len(out) >= limit:
+            break
+        if r.get("folder_path"):
+            out.append({"name": r["folder"], "folder": True, "count": 1, "size": r["size"], "from": r["from"],
+                        "time": r["time"], "folder_path": r["folder_path"]})
+        else:
+            out.append({"name": r["name"], "folder": False, "count": 1, "size": r["size"],
+                        "from": r["from"], "time": r["time"]})
+    return out
+
+
 def unique_path(folder, name):
     base, ext = os.path.splitext(name)
     path, n = os.path.join(folder, name), 1
@@ -298,11 +381,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             LAST_UI[0] = time.time()
             with LOCK:
-                received = RECEIVED[:50]
+                received = group_received(RECEIVED, 50)
                 incoming = [dict(v) for v in INCOMING.values()]
                 offers = [{"id": o["id"], "from": o["from"], "ip": o["ip"], "count": len(o["files"]),
                            "total": sum(max(int(f.get("size") or 0), 0) for f in o["files"]),
                            "names": [str(f.get("name", "file"))[:120] for f in o["files"][:8]],
+                           "items": summarize(o["files"])[:8], "groups": len(summarize(o["files"])),
                            "left": max(0, int(o["created"] + OFFER_WAIT - time.time()))}
                           for o in OFFERS.values() if o["decision"] is None]
             upd = UPDATE["available"]
@@ -316,6 +400,8 @@ class Handler(BaseHTTPRequestHandler):
                                           "port": STATE["port"], "dir": STATE["dir"],
                                           "receiving": STATE["receiving"]},
                                    "peers": live_peers(), "received": received,
+                                   "trusted": [{"key": k, "name": v.get("name", "?"), "ip": v.get("ip", "")}
+                                               for k, v in trusted_devices().items()],
                                    "incoming": incoming, "offers": offers, "now": time.time()})
         self.send_json({"error": "not found"}, 404)
 
@@ -339,6 +425,8 @@ class Handler(BaseHTTPRequestHandler):
                 if offer and offer["decision"] is None:
                     offer["decision"] = q.get("ok") == "1"
                     offer["event"].set()
+            if offer and offer["decision"] and q.get("trust") == "1" and offer.get("key"):
+                set_trusted(offer["key"], {"name": offer["from"], "ip": offer["ip"], "since": time.time()})
             return self.send_json({"ok": bool(offer)})
         if u.path == "/api/add-peer":
             host = q.get("ip", "").strip()
@@ -350,8 +438,16 @@ class Handler(BaseHTTPRequestHandler):
                 MANUAL.add((host, port))
             probe_manual(host, port)
             return self.send_json({"ok": True})
+        if u.path == "/api/untrust":               # "Remove" in the trusted devices list
+            set_trusted(q.get("key", ""), None)
+            return self.send_json({"ok": True})
         if u.path == "/api/open-folder":
-            open_folder(STATE["dir"])
+            target = STATE["dir"]
+            if q.get("folder"):                    # a received folder (only ones we created)
+                with LOCK:
+                    paths = {r["folder_path"] for r in RECEIVED if r.get("folder_path")}
+                target = q["folder"] if q["folder"] in paths else target
+            open_folder(target)
             return self.send_json({"ok": True})
         if u.path == "/api/quit":                  # the app runs without a window, so quit from the UI
             self.send_json({"ok": True})
@@ -408,16 +504,28 @@ class Handler(BaseHTTPRequestHandler):
         if not STATE["receiving"]:
             self.close_connection = True
             return self.send_json({"error": "receiving is turned off"}, 403)
-        name = safe_name(q.get("name", "file"))
+        parts = safe_parts(q.get("name", "file"))
+        name = parts[-1]
         sender = q.get("from", self.client_address[0])[:64]
         ip = self.client_address[0]
-        if APPROVED.get(ip, 0) < time.time():     # not accepted yet (older sender): ask now
-            if not ask_user(ip, sender, [{"name": name, "size": length}]):
+        key = trust_key(ip, sender, q.get("id", "")[:64])
+        if APPROVED.get(ip, 0) < time.time():     # not accepted yet (older sender, or trusted): ask now
+            if not ask_user(ip, sender, [{"name": "/".join(parts), "size": length}], key):
                 self.close_connection = True
                 return self.send_json({"error": f"{STATE['name']} did not accept the files"}, 403)
         APPROVED[ip] = time.time() + APPROVE_SECS
         os.makedirs(STATE["dir"], exist_ok=True)
-        final = unique_path(STATE["dir"], name)
+        folder, top, topdir = STATE["dir"], None, None
+        if len(parts) > 1:                        # part of a folder: recreate it
+            top = parts[0]
+            bkey = (ip, q.get("batch", ""), top)
+            with LOCK:                            # one fresh "Trip" (or "Trip (1)") per transfer
+                topdir = BATCH_DIRS.get(bkey)
+                if not topdir or not os.path.isdir(topdir):
+                    topdir = BATCH_DIRS[bkey] = unique_dir(STATE["dir"], top)
+            folder = os.path.join(topdir, *parts[1:-1])
+            os.makedirs(folder, exist_ok=True)
+        final = unique_path(folder, name)
         part = final + ".part"
         got = 0
         tid = uuid.uuid4().hex
@@ -449,7 +557,10 @@ class Handler(BaseHTTPRequestHandler):
         os.replace(part, final)
         with LOCK:
             RECEIVED.insert(0, {"name": os.path.basename(final), "size": got,
-                                "from": sender, "time": time.time(), "path": final})
+                                "from": sender, "time": time.time(), "path": final,
+                                "folder": os.path.basename(topdir) if topdir else None,
+                                "folder_path": topdir, "batch": q.get("batch", "")})
+            del RECEIVED[2000:]
         print(f"  <- received {os.path.basename(final)} ({human(got)}) from {sender}")
         self.send_json({"ok": True, "saved_as": os.path.basename(final)})
 
@@ -465,7 +576,8 @@ class Handler(BaseHTTPRequestHandler):
         if not STATE["receiving"]:
             return self.send_json({"error": "receiving is turned off"}, 403)
         sender = q.get("from", self.client_address[0])[:64]
-        decision = ask_user(self.client_address[0], sender, files or [{"name": "files", "size": -1}])
+        key = trust_key(self.client_address[0], sender, q.get("id", "")[:64])
+        decision = ask_user(self.client_address[0], sender, files or [{"name": "files", "size": -1}], key)
         if decision:
             return self.send_json({"ok": True})
         if decision is None:
@@ -481,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "device is no longer online"}, 404)
         try:
             conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=OFFER_WAIT + 15)
-            conn.request("POST", "/offer?" + urllib.parse.urlencode({"from": STATE["name"]}), body,
+            conn.request("POST", "/offer?" + urllib.parse.urlencode({"from": STATE["name"], "id": STATE["id"]}), body,
                          {"Content-Type": "application/json"})
             resp = conn.getresponse()
             result = json.loads(resp.read() or b"{}")
@@ -502,7 +614,8 @@ class Handler(BaseHTTPRequestHandler):
         if not peer:
             self.drain(length)
             return self.send_json({"error": "device is no longer online"}, 404)
-        qs = urllib.parse.urlencode({"name": q.get("name", "file"), "from": STATE["name"]})
+        qs = urllib.parse.urlencode({"name": q.get("name", "file"), "from": STATE["name"],
+                                     "id": STATE["id"], "batch": q.get("batch", "")})
         start = time.time()
         try:
             conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=120)
@@ -735,8 +848,9 @@ input{font:inherit;padding:7px 10px;border-radius:8px;border:1px solid var(--lin
 <div class="muted" id="nopeers">Looking for other devices… open LanShare on the other laptop or phone too.</div>
 <details style="margin-top:10px"><summary class="muted">Not showing up? Add by IP</summary>
 <div class="row" style="margin-top:8px"><input id="ip" placeholder="192.168.1.23 or IP:port"><button onclick="addPeer()">Add</button></div></details></div>
-<div class="card"><h2>Send</h2><div id="drop">Drop files here, click to choose, or paste with Ctrl+V<br><span class="muted" id="target">Pick a device above first</span></div>
-<input type="file" id="pick" multiple hidden>
+<div class="card"><h2>Send</h2><div id="drop">Drop files or folders here, click to choose files, or paste with Ctrl+V<br><span class="muted" id="target">Pick a device above first</span></div>
+<input type="file" id="pick" multiple hidden><input type="file" id="pickdir" webkitdirectory multiple hidden>
+<div class="row" style="margin-top:8px"><button onclick="$('pick').click()">Choose files</button><button onclick="$('pickdir').click()">Choose a folder</button></div>
 <div id="stagebox" style="display:none;margin-top:12px"><div class="row" style="justify-content:space-between"><b id="stagehdr">Ready to send</b><button class="x" onclick="clearStaged()">Clear</button></div>
 <div id="stagelist"></div><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="primary" id="sendbtn" onclick="askSend()">Send</button></div></div>
 <div id="jobs"></div></div>
@@ -747,11 +861,13 @@ input{font:inherit;padding:7px 10px;border-radius:8px;border:1px solid var(--lin
 <div id="modal"><div class="card"><h2>Confirm</h2><div id="mq"></div><ul id="mlist"></ul>
 <div class="row" style="justify-content:flex-end"><button onclick="closeModal()">Cancel</button><button class="primary" id="mok" onclick="confirmSend()">Yes, send</button></div></div></div>
 <div id="ask"><div class="card"><h2>Incoming files</h2><div id="aq"></div><ul id="alist"></ul>
+<label class="muted" style="display:block;margin:-4px 0 12px"><input type="checkbox" id="atrust" style="width:auto" checked> Always accept from <span id="aname">this device</span> (don't ask again)</label>
 <div class="row" style="justify-content:space-between"><span class="muted" id="aleft"></span><div class="row"><button onclick="answer(false)">Decline</button><button class="primary" id="aok" onclick="answer(true)">Accept</button></div></div></div></div>
 <div class="card" id="incard" style="display:none"><h2>Receiving now</h2><div id="incoming"></div></div>
 <div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Received</h2>
 <div class="row"><label class="muted"><input type="checkbox" id="recv" style="width:auto" checked> Accept files</label><button onclick="post('/api/open-folder')">Open folder</button></div></div>
 <div id="received" style="margin-top:10px"></div></div>
+<div class="card" id="trustcard" style="display:none"><h2>Trusted devices</h2><div class="muted" style="margin-bottom:6px">Files from these devices come in without asking.</div><div id="trusted"></div></div>
 </main><script>
 let sel=null,peers=[],myName='';const $=id=>document.getElementById(id);
 const fmt=n=>{const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n)+' '+u[i]};
@@ -785,7 +901,9 @@ async function refresh(){try{const s=await (await fetch('/api/state')).json();
  $('recv').checked=s.me.receiving;showAsk((s.offers||[]).find(o=>!answered.has(o.id)));
  $('incard').style.display=s.incoming.length?'':'none';
  $('incoming').innerHTML=s.incoming.map(r=>{const t=Math.max(s.now-r.start,.001);return `<div class="job"><b>${esc(r.name)}</b> <span class="muted">from ${esc(r.from)} · ${fmt(r.got)} / ${fmt(r.total)} · ${fmt(r.got/t)}/s</span><div class="bar"><i style="width:${r.total?r.got/r.total*100:0}%"></i></div></div>`}).join('');
- $('received').innerHTML=s.received.length?s.received.map(r=>`<div class="job"><b>${esc(r.name)}</b> <span class="muted">${fmt(r.size)} from ${esc(r.from)} · ${new Date(r.time*1000).toLocaleTimeString()}</span></div>`).join(''):'<div class="muted">Nothing yet.</div>';
+ $('received').innerHTML=s.received.length?s.received.map(r=>r.folder?`<div class="job row" style="justify-content:space-between"><span>📁 <b>${esc(r.name)}</b> <span class="muted">${r.count} file${r.count===1?'':'s'} · ${fmt(r.size)} from ${esc(r.from)} · ${new Date(r.time*1000).toLocaleTimeString()}</span></span><button class="bbtn" data-p="${esc(r.folder_path)}" onclick="post('/api/open-folder?folder='+encodeURIComponent(this.dataset.p))">Open</button></div>`:`<div class="job"><b>${esc(r.name)}</b> <span class="muted">${fmt(r.size)} from ${esc(r.from)} · ${new Date(r.time*1000).toLocaleTimeString()}</span></div>`).join(''):'<div class="muted">Nothing yet.</div>';
+ const tr=s.trusted||[];$('trustcard').style.display=tr.length?'':'none';
+ $('trusted').innerHTML=tr.map(d=>`<div class="staged"><b>${esc(d.name)}</b><span class="muted">${esc(d.ip)}</span><button class="bbtn" data-k="${esc(d.key)}" onclick="untrust(this.dataset.k)">Remove</button></div>`).join('');
 }catch(e){$('me').textContent='LanShare is not running.'}}
 function choose(id){sel=id;refresh()}
 let bPeer=null,bKind='images',bOff=0,bBusy=false;
@@ -815,41 +933,59 @@ function devIcon(d){return `<svg class="dev" viewBox="0 0 24 24" fill="none" str
 function quitApp(){if(!confirm('Quit LanShare? This laptop will stop receiving files until you open it again.'))return;
  clearInterval(ticker);post('/api/quit').finally(()=>{document.body.innerHTML='<main><h1>LanShare is closed</h1><p class="muted">Open it again from the LanShare icon on the desktop. You can close this tab.</p></main>'})}
 const queue=[];let busy=false;
-async function enqueue(files){if(!sel){alert('Pick a device first');return}const t=peers.find(p=>p.id===sel),peer=sel,jobs=[];
- for(const f of files){const el=document.createElement('div');el.className='job';el.innerHTML=`<b>${esc(f.name)}</b> <span class="muted">→ ${esc(t.name)} · <span class="st">waiting for ${esc(t.name)} to accept…</span></span><div class="bar"><i></i></div>`;$('jobs').prepend(el);jobs.push({f,peer,el})}
- let r={};try{const res=await fetch('/api/offer?peer='+peer,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files:files.map(f=>({name:f.name,size:f.size}))})});r=await res.json();if(!res.ok&&!r.error)r.error='not accepted'}catch(e){r={error:'could not reach '+t.name}}
- if(r.error){for(const j of jobs)j.el.querySelector('.st').innerHTML='<span class="err">'+esc(r.error)+'</span>';return}
- for(const j of jobs)j.el.querySelector('.st').textContent='waiting';queue.push(...jobs);pump()}
-function pump(){if(busy||!queue.length)return;busy=true;const {f,peer,el}=queue.shift();const st=el.querySelector('.st'),bar=el.querySelector('i');
+const relOf=f=>f._rel||f.webkitRelativePath||f.name;
+const topOf=f=>{const r=relOf(f),i=r.indexOf('/');return i>0?r.slice(0,i):null};
+async function untrust(key){if(!confirm('Ask again before accepting files from this device?'))return;await post('/api/untrust?key='+encodeURIComponent(key));refresh()}
+async function enqueue(files){if(!sel){alert('Pick a device first');return}const t=peers.find(p=>p.id===sel),peer=sel,jobs=[],batch=Math.random().toString(36).slice(2,10),groups={};
+ for(const f of files){const top=topOf(f);let el,grp=null;
+  if(top){grp=groups[top];if(!grp){el=document.createElement('div');el.className='job';el.innerHTML=`📁 <b>${esc(top)}</b> <span class="muted">→ ${esc(t.name)} · <span class="st">waiting for ${esc(t.name)} to accept…</span></span><div class="bar"><i></i></div>`;$('jobs').prepend(el);grp=groups[top]={el,count:0,total:0,sent:0,done:0,failed:0}}
+   grp.count++;grp.total+=f.size;el=grp.el}
+  else{el=document.createElement('div');el.className='job';el.innerHTML=`<b>${esc(f.name)}</b> <span class="muted">→ ${esc(t.name)} · <span class="st">waiting for ${esc(t.name)} to accept…</span></span><div class="bar"><i></i></div>`;$('jobs').prepend(el)}
+  jobs.push({f,peer,el,grp,batch})}
+ const els=[...new Set(jobs.map(j=>j.el))];
+ let r={};try{const res=await fetch('/api/offer?peer='+peer,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files:files.map(f=>({name:relOf(f),size:f.size}))})});r=await res.json();if(!res.ok&&!r.error)r.error='not accepted'}catch(e){r={error:'could not reach '+t.name}}
+ if(r.error){for(const el of els)el.querySelector('.st').innerHTML='<span class="err">'+esc(r.error)+'</span>';return}
+ for(const el of els)el.querySelector('.st').textContent='waiting';queue.push(...jobs);pump()}
+function pump(){if(busy||!queue.length)return;busy=true;const {f,peer,el,grp,batch}=queue.shift();const st=el.querySelector('.st'),bar=el.querySelector('i');
  const x=new XMLHttpRequest();const t0=performance.now();
- x.open('POST','/api/send?peer='+peer+'&name='+encodeURIComponent(f.name));
- x.upload.onprogress=e=>{const s=(performance.now()-t0)/1000;bar.style.width=(e.loaded/e.total*100)+'%';st.textContent=fmt(e.loaded)+' / '+fmt(e.total)+(s>.3?' · '+fmt(e.loaded/s)+'/s':'')};
- x.onload=()=>{let r={};try{r=JSON.parse(x.responseText)}catch(e){}
-  if(x.status===200){el.classList.add('done');bar.style.width='100%';st.textContent='done · '+fmt(f.size)+' in '+r.seconds.toFixed(1)+'s ('+fmt(f.size/Math.max(r.seconds,.001))+'/s)'}
-  else{st.innerHTML='<span class="err">'+esc(r.error||'failed')+'</span>'}busy=false;pump()};
- x.onerror=()=>{st.innerHTML='<span class="err">failed</span>';busy=false;pump()};x.send(f)}
+ const show=(loaded,s)=>{if(grp){bar.style.width=((grp.done+loaded)/Math.max(grp.total,1)*100)+'%';st.textContent=`file ${grp.sent+grp.failed+1} of ${grp.count} · `+fmt(grp.done+loaded)+' / '+fmt(grp.total)+(s>.3?' · '+fmt(loaded/s)+'/s':'')}
+  else{bar.style.width=(loaded/Math.max(f.size,1)*100)+'%';st.textContent=fmt(loaded)+' / '+fmt(f.size)+(s>.3?' · '+fmt(loaded/s)+'/s':'')}};
+ x.open('POST','/api/send?peer='+peer+'&name='+encodeURIComponent(relOf(f))+'&batch='+batch);
+ x.upload.onprogress=e=>show(e.loaded,(performance.now()-t0)/1000);
+ const fin=(ok,msg,secs)=>{if(grp){if(ok){grp.done+=f.size;grp.sent++}else grp.failed++;
+   if(grp.sent+grp.failed===grp.count){if(!grp.failed){el.classList.add('done');bar.style.width='100%';st.textContent=`done · ${grp.count} file${grp.count===1?'':'s'} · ${fmt(grp.total)}`}
+    else st.innerHTML=`<span class="err">${grp.failed} of ${grp.count} files failed (${esc(msg||'')})</span>`}}
+  else if(ok){el.classList.add('done');bar.style.width='100%';st.textContent='done · '+fmt(f.size)+' in '+secs.toFixed(1)+'s ('+fmt(f.size/Math.max(secs,.001))+'/s)'}
+  else st.innerHTML='<span class="err">'+esc(msg||'failed')+'</span>';busy=false;pump()};
+ x.onload=()=>{let r={};try{r=JSON.parse(x.responseText)}catch(e){}if(x.status===200)fin(true,'',r.seconds);else fin(false,r.error||'failed')};
+ x.onerror=()=>fin(false,'failed');x.send(f)}
 // ---- someone wants to send us files
 let askId=null;const answered=new Set();
 function showAsk(o){if(!o){if(askId){askId=null;$('ask').classList.remove('on');document.title='LanShare'}return}
  $('aleft').textContent='Waiting for your answer · '+o.left+'s';if(askId===o.id&&$('ask').classList.contains('on'))return;askId=o.id;
- const n=o.count,tot=o.total>0?' ('+fmt(o.total)+')':'';
- $('aq').innerHTML=`<b>${esc(o.from)}</b> <span class="muted">(${esc(o.ip)})</span> wants to send you <b>${n} file${n===1?'':'s'}</b>${tot}.`;
- $('alist').innerHTML=o.names.map(x=>`<li>${esc(x)}</li>`).join('')+(n>o.names.length?`<li class="muted">and ${n-o.names.length} more</li>`:'');
+ const n=o.count,tot=o.total>0?' ('+fmt(o.total)+')':'',items=o.items||[],nf=items.filter(i=>i.folder).length;
+ $('aq').innerHTML=`<b>${esc(o.from)}</b> <span class="muted">(${esc(o.ip)})</span> wants to send you <b>${n} file${n===1?'':'s'}</b>${nf?` in ${nf} folder${nf===1?'':'s'}`:''}${tot}.`;
+ $('alist').innerHTML=items.map(i=>i.folder?`<li>📁 <b>${esc(i.name)}</b> <span class="muted">${i.count} file${i.count===1?'':'s'}${i.size?' · '+fmt(i.size):''}</span></li>`:`<li>${esc(i.name)}</li>`).join('')+(o.groups>items.length?`<li class="muted">and ${o.groups-items.length} more</li>`:'');
+ $('aname').textContent=o.from;$('atrust').checked=true;
  $('ask').classList.add('on');document.title='⬇ '+o.from+' wants to send files';$('aok').focus()}
-function answer(ok){if(!askId)return;answered.add(askId);post('/api/offer-reply?id='+askId+'&ok='+(ok?1:0));askId=null;$('ask').classList.remove('on');document.title='LanShare'}
+function answer(ok){if(!askId)return;answered.add(askId);post('/api/offer-reply?id='+askId+'&ok='+(ok?1:0)+(ok&&$('atrust').checked?'&trust=1':''));askId=null;$('ask').classList.remove('on');document.title='LanShare'}
 let staged=[];
-function stage(files){for(const f of files){if(!staged.some(g=>g.name===f.name&&g.size===f.size&&g.lastModified===f.lastModified))staged.push(f)}renderStage()}
+function stage(files){for(const f of files){if(!staged.some(g=>relOf(g)===relOf(f)&&g.size===f.size&&g.lastModified===f.lastModified))staged.push(f)}renderStage()}
 function unstage(i){staged.splice(i,1);renderStage()}
+function unstageFolder(top){staged=staged.filter(f=>topOf(f)!==top);renderStage()}
+function stageRows(list){const rows=[],seen={};list.forEach((f,i)=>{const top=topOf(f);
+ if(!top){rows.push({file:f,i});return}if(!seen[top]){seen[top]={top,count:0,size:0};rows.push(seen[top])}seen[top].count++;seen[top].size+=f.size});return rows}
 function clearStaged(){staged=[];renderStage()}
-function renderStage(){$('stagebox').style.display=staged.length?'':'none';
- $('stagehdr').textContent='Ready to send: '+staged.length+' file'+(staged.length===1?'':'s')+' · '+fmt(staged.reduce((a,f)=>a+f.size,0));
- $('stagelist').innerHTML=staged.map((f,i)=>`<div class="staged"><b title="${esc(f.name)}">${esc(f.name)}</b><span class="muted">${fmt(f.size)}</span><button class="x" title="Remove" onclick="unstage(${i})">✕</button></div>`).join('');updStage()}
+function renderStage(){$('stagebox').style.display=staged.length?'':'none';const rows=stageRows(staged);
+ $('stagehdr').textContent='Ready to send: '+staged.length+' file'+(staged.length===1?'':'s')+(rows.some(r=>r.top)?' in '+rows.length+' item'+(rows.length===1?'':'s'):'')+' · '+fmt(staged.reduce((a,f)=>a+f.size,0));
+ $('stagelist').innerHTML=rows.map(r=>r.top?`<div class="staged">📁<b title="${esc(r.top)}">${esc(r.top)}</b><span class="muted">${r.count} file${r.count===1?'':'s'} · ${fmt(r.size)}</span><button class="x" title="Remove folder" data-t="${esc(r.top)}" onclick="unstageFolder(this.dataset.t)">✕</button></div>`
+  :`<div class="staged"><b title="${esc(r.file.name)}">${esc(r.file.name)}</b><span class="muted">${fmt(r.file.size)}</span><button class="x" title="Remove" onclick="unstage(${r.i})">✕</button></div>`).join('');updStage()}
 function updStage(){const t=peers.find(p=>p.id===sel);$('sendbtn').disabled=!staged.length||!t;$('sendbtn').textContent=t?'Send to '+t.name:'Pick a device first'}
 let pending=null;
 function askSend(){const t=peers.find(p=>p.id===sel);if(!t||!staged.length)return;pending={files:staged.slice(),peer:t.id};
  const n=staged.length,tot=fmt(staged.reduce((a,f)=>a+f.size,0));
  $('mq').innerHTML=`Do you want to send <b>${n} file${n===1?'':'s'}</b> (${tot}) to <b>${esc(t.name)}</b> <span class="muted">(${esc(t.ip)})</span>?`;
- $('mlist').innerHTML=staged.slice(0,8).map(f=>`<li>${esc(f.name)}</li>`).join('')+(n>8?`<li class="muted">and ${n-8} more</li>`:'');
+ const rows=stageRows(staged);$('mlist').innerHTML=rows.slice(0,8).map(r=>r.top?`<li>📁 <b>${esc(r.top)}</b> <span class="muted">${r.count} file${r.count===1?'':'s'} · ${fmt(r.size)}</span></li>`:`<li>${esc(r.file.name)}</li>`).join('')+(rows.length>8?`<li class="muted">and ${rows.length-8} more</li>`:'');
  $('modal').classList.add('on');$('mok').focus()}
 function closeModal(){$('modal').classList.remove('on');pending=null}
 function confirmSend(){if(!pending)return;if(!peers.find(p=>p.id===pending.peer)){alert('That device went offline.');return closeModal()}
@@ -859,8 +995,16 @@ $('modal').onclick=e=>{if(e.target.id==='modal')closeModal()};
 document.addEventListener('paste',e=>{if(e.target.tagName==='INPUT')return;const fs=[...(e.clipboardData&&e.clipboardData.files||[])];
  if(fs.length){e.preventDefault();stage(fs.map((f,i)=>f.name&&f.name!=='image.png'?f:new File([f],'pasted-'+new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)+(fs.length>1?'-'+(i+1):'')+'.'+((f.type.split('/')[1]||'bin').replace('jpeg','jpg')),{type:f.type})))}});
 const d=$('drop');d.onclick=()=>$('pick').click();$('pick').onchange=e=>{stage(e.target.files);e.target.value=''};
+$('pickdir').onchange=e=>{stage(e.target.files);e.target.value=''};
+function readEntry(entry,out){return new Promise(res=>{
+ if(entry.isFile)entry.file(f=>{f._rel=entry.fullPath.replace(/^\/+/,'');out.push(f);res()},()=>res());
+ else if(entry.isDirectory){const rd=entry.createReader(),all=[];const more=()=>rd.readEntries(async es=>{if(!es.length){for(const c of all)await readEntry(c,out);return res()}all.push(...es);more()},()=>res());more()}
+ else res()})}
+async function dropped(dt){const entries=[...(dt.items||[])].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean);
+ if(!entries.length||!entries.some(e=>e.isDirectory))return stage(dt.files);
+ const out=[];$('target').textContent='Reading folder…';for(const e of entries)await readEntry(e,out);stage(out);refresh()}
 d.ondragover=e=>{e.preventDefault();d.classList.add('over')};d.ondragleave=()=>d.classList.remove('over');
-d.ondrop=e=>{e.preventDefault();d.classList.remove('over');stage(e.dataTransfer.files)};
+d.ondrop=e=>{e.preventDefault();d.classList.remove('over');dropped(e.dataTransfer)};
 refresh();const ticker=setInterval(refresh,700);
 </script></body></html>"""
 
@@ -911,6 +1055,10 @@ def main():
         STATE["name"] = saved["name"]
     if a.dir:
         STATE["dir"] = os.path.abspath(os.path.expanduser(a.dir))
+    if saved.get("device_id"):  # keep the same id across restarts, so "trusted" survives
+        STATE["id"] = saved["device_id"]
+    else:
+        save_settings(device_id=STATE["id"])
     server = None
     for port in candidates + [0]:
         try:

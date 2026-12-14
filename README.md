@@ -9,7 +9,8 @@ One file, no installs beyond Python 3.8+. Works on Windows, macOS and Linux.
    - macOS / Linux: `python3 lanshare.py`
    - Windows: `py lanshare.py` (or double-click the file)
 4. A browser tab opens at http://127.0.0.1:41817. Within ~2 seconds each laptop lists the other under "Devices on this Wi-Fi".
-5. Click the other laptop, then drop files on the box. Files arrive in `~/Downloads/LanShare` on the receiving laptop.
+5. Click the other laptop, then drop files or whole folders on the box (or use **Choose a folder**). Files arrive in `~/Downloads/LanShare` on the receiving laptop; a folder arrives as the same folder, with its subfolders.
+6. The first time a device sends, you're asked to Accept. Leave **Always accept from this device** ticked and it won't ask again; remove it under **Trusted devices**.
 
 **Windows:** when the firewall asks, allow Python on **Private networks**.
 **macOS:** allow incoming connections if prompted.

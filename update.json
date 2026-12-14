@@ -1,11 +1,11 @@
 {
-  "version": "1.1.0",
-  "notes": "Check for updates and Update now buttons; LanShare can update itself from GitHub.",
+  "version": "1.2.0",
+  "notes": "Send whole folders (shown with file count and size, recreated on the other laptop). Trusted devices: tick 'Always accept' once and that device sends without asking.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "59644b3e51f9f7478619793f2cc688f28cce034f6a2bab4d3785d381c41af382",
-      "size": 55873
+      "sha256": "2fd06a01ad8c17eedcdc2e8f1940d7f3d368c68ee2929db2e52ae73780bc7c2e",
+      "size": 66268
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",
