@@ -11,21 +11,28 @@ Before files arrive, LanShare asks you to Accept or Decline them.
 Received files land in ~/Downloads/LanShare (change with --dir).
 """
 import argparse
+import hashlib
 import http.client
 import json
 import os
 import platform
+import shutil
+import ssl
 import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
+VERSION = "1.1.0"            # bump with tools/release.py, which also writes update.json
+UPDATE_REPO = "iliassou45/lanshare"
+UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
 HTTP_PORT = 41817
 DISCOVERY_PORT = 41818
@@ -298,7 +305,14 @@ class Handler(BaseHTTPRequestHandler):
                            "names": [str(f.get("name", "file"))[:120] for f in o["files"][:8]],
                            "left": max(0, int(o["created"] + OFFER_WAIT - time.time()))}
                           for o in OFFERS.values() if o["decision"] is None]
-            return self.send_json({"me": {"name": STATE["name"], "ip": local_ip(),
+            upd = UPDATE["available"]
+            return self.send_json({"version": VERSION,
+                                   "update": {"available": upd and {"version": upd.get("version"),
+                                                                    "notes": upd.get("notes", "")},
+                                              "error": UPDATE["error"], "checking": UPDATE["checking"],
+                                              "needs_key": UPDATE["needs_key"],
+                                              "installing": UPDATE["installing"]},
+                                   "me": {"name": STATE["name"], "ip": local_ip(),
                                           "port": STATE["port"], "dir": STATE["dir"],
                                           "receiving": STATE["receiving"]},
                                    "peers": live_peers(), "received": received,
@@ -351,6 +365,36 @@ class Handler(BaseHTTPRequestHandler):
             STATE["name"] = name
             save_settings(name=name)
             return self.send_json({"ok": True, "name": name})
+        if u.path == "/api/update/check":          # "Check for updates" button
+            check_update()
+            upd = UPDATE["available"]
+            return self.send_json({"version": VERSION, "error": UPDATE["error"], "needs_key": UPDATE["needs_key"],
+                                   "available": upd and {"version": upd.get("version"), "notes": upd.get("notes", "")}})
+        if u.path == "/api/update/token":          # read-only GitHub key for the private repo
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                token = json.loads(self.rfile.read(min(length, 4096)) or b"{}").get("token", "").strip()
+            except ValueError:
+                token = ""
+            if not token:
+                return self.send_json({"error": "empty key"}, 400)
+            save_settings(github_token=token)
+            check_update()
+            upd = UPDATE["available"]
+            return self.send_json({"version": VERSION, "error": UPDATE["error"],
+                                   "available": upd and {"version": upd.get("version"), "notes": upd.get("notes", "")}})
+        if u.path == "/api/update/install":        # "Update now": download, swap files, restart
+            if UPDATE["installing"]:
+                return self.send_json({"error": "already updating"}, 409)
+            UPDATE["installing"] = True
+            try:
+                install_update()
+            except Exception as e:
+                UPDATE["installing"] = False
+                return self.send_json({"error": str(e)}, 500)
+            self.send_json({"ok": True, "version": UPDATE["available"].get("version")})
+            restart(self.server)
+            return
         if u.path == "/api/receiving":
             STATE["receiving"] = q.get("on") == "1"
             return self.send_json({"ok": True})
@@ -537,6 +581,118 @@ def human(n):
     return f"{n:.1f} TB"
 
 
+# --------------------------------------------------------------------------- self-update
+# The repo's update.json lists the newest version and the files that make it up, each with a
+# SHA-256. "Update" downloads them, checks the hashes, swaps them in next to this script and
+# restarts LanShare. The repo is public; a GitHub key ("github_token" in settings.json, set with the
+# "Update key" button that appears when GitHub refuses) is only needed if it is ever made private.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+UPDATE = {"checking": False, "available": None, "error": None, "checked": 0.0, "installing": False,
+          "needs_key": False}
+ARGV = list(sys.argv)
+
+
+def version_tuple(v):
+    return tuple(int(x) if x.isdigit() else 0 for x in str(v).split("."))
+
+
+def github_get(path, timeout=20):
+    """Raw bytes of a file in the repo at UPDATE_BRANCH."""
+    url = (f"https://api.github.com/repos/{UPDATE_REPO}/contents/"
+           f"{urllib.parse.quote(path)}?ref={UPDATE_BRANCH}")
+    headers = {"Accept": "application/vnd.github.raw", "User-Agent": "LanShare-updater"}
+    token = load_settings().get("github_token")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
+        return r.read()
+
+
+def check_update():
+    """Ask GitHub for update.json; remember the newer version, if any."""
+    if FROZEN:
+        UPDATE["error"] = "This copy of LanShare is a packaged .exe and can't update itself."
+        return UPDATE
+    UPDATE["checking"] = True
+    try:
+        info = json.loads(github_get("update.json"))
+        newer = version_tuple(info.get("version", "0")) > version_tuple(VERSION)
+        UPDATE["available"] = info if newer else None
+        UPDATE["error"] = None
+        UPDATE["needs_key"] = False
+    except Exception as e:      # offline, GitHub down, private repo without a token...
+        code = getattr(e, "code", None)
+        if code in (401, 403, 404):
+            UPDATE["error"] = ("GitHub refused the update key. Paste a new one with \"Update key\"."
+                               if load_settings().get("github_token") else
+                               "Updates need a GitHub key first. Click \"Update key\" and paste it.")
+            UPDATE["needs_key"] = True
+        else:
+            UPDATE["error"] = f"Could not check for updates: {e}"
+    finally:
+        UPDATE["checking"] = False
+        UPDATE["checked"] = time.time()
+    return UPDATE
+
+
+def install_update():
+    """Download every file in update.json, verify it, replace the local copies, restart."""
+    info = UPDATE.get("available")
+    if not info:
+        raise RuntimeError("No update to install. Check for updates first.")
+    staged = []
+    try:
+        for name, meta in info.get("files", {}).items():
+            if os.path.basename(name) != name:          # only files next to lanshare.py
+                raise RuntimeError(f"bad file name in update.json: {name}")
+            data = github_get(meta["path"], timeout=60)
+            if hashlib.sha256(data).hexdigest() != meta["sha256"].lower():
+                raise RuntimeError(f"{name} did not download correctly (checksum mismatch). Try again.")
+            tmp = os.path.join(APP_DIR, name + ".new")
+            with open(tmp, "wb") as f:
+                f.write(data)
+            staged.append((tmp, os.path.join(APP_DIR, name)))
+        for tmp, dest in staged:
+            if os.path.exists(dest):
+                shutil.copy2(dest, dest + ".old")       # one step back, in case
+            os.replace(tmp, dest)
+    finally:
+        for tmp, _ in staged:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    print(f"updated to {info.get('version')}; restarting")
+
+
+def restart(server):
+    """Start a fresh LanShare on the same port and stop this one."""
+    def go():
+        time.sleep(0.5)                 # let the HTTP answer reach the page
+        try:
+            server.socket.close()       # free the port for the new process
+        except OSError:
+            pass
+        args = [a for a in ARGV[1:] if a != "--no-browser"]
+        if "--port" not in args:
+            args += ["--port", str(STATE["port"])]
+        exe = sys.executable
+        if os.name == "nt" and sys.stdout is not sys.__stdout__:   # pythonw run: stay windowless
+            alt = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            exe = alt if os.path.exists(alt) else exe
+        subprocess.Popen([exe, os.path.join(APP_DIR, "lanshare.py")] + args + ["--no-browser"],
+                         cwd=APP_DIR, close_fds=True)
+        os._exit(0)
+    threading.Thread(target=go, daemon=True).start()
+
+
+def update_loop():
+    """Look for updates a minute after start, then every 6 hours."""
+    time.sleep(60)
+    while True:
+        check_update()
+        time.sleep(6 * 3600)
+
+
 # --------------------------------------------------------------------------- UI
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>LanShare</title>
@@ -573,7 +729,8 @@ input{font:inherit;padding:7px 10px;border-radius:8px;border:1px solid var(--lin
 .tile .meta a{text-decoration:none;color:var(--acc);font-size:15px}#bmsg{padding:24px 16px;text-align:center;grid-column:1/-1}
 .bbtn{padding:3px 10px;font-size:13px}
 </style></head><body><main>
-<div class="row" style="justify-content:space-between"><h1 style="display:flex;align-items:center;gap:10px"><img src="/favicon.ico" width="32" height="32" alt="">LanShare</h1><button onclick="quitApp()" title="Stop LanShare on this laptop">Quit LanShare</button></div><div class="sub"><span id="me">…</span> <button class="bbtn" onclick="renameMe()" title="Change the name other devices see">Rename</button></div>
+<div class="row" style="justify-content:space-between"><h1 style="display:flex;align-items:center;gap:10px"><img src="/favicon.ico" width="32" height="32" alt="">LanShare</h1><div class="row"><button onclick="checkUpdate()" id="updbtn" title="Look for a newer LanShare on GitHub">Check for updates</button><button onclick="setKey()" id="keybtn" style="display:none" title="Paste the GitHub key that lets this laptop download updates">Update key</button><button onclick="quitApp()" title="Stop LanShare on this laptop">Quit LanShare</button></div></div>
+<div class="card" id="updcard" style="display:none;border-color:var(--acc)"><div class="row" style="justify-content:space-between"><div><b id="updtitle"></b><div class="muted" id="updnotes"></div></div><button class="primary" id="updnow" onclick="installUpdate()">Update now</button></div></div><div class="sub"><span id="me">…</span> <button class="bbtn" onclick="renameMe()" title="Change the name other devices see">Rename</button></div>
 <div class="card"><h2>Devices on this Wi-Fi</h2><div id="peers"></div>
 <div class="muted" id="nopeers">Looking for other devices… open LanShare on the other laptop or phone too.</div>
 <details style="margin-top:10px"><summary class="muted">Not showing up? Add by IP</summary>
@@ -600,10 +757,26 @@ let sel=null,peers=[],myName='';const $=id=>document.getElementById(id);
 const fmt=n=>{const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n)+' '+u[i]};
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function post(u){return fetch(u,{method:'POST'})}
+let myVersion=null,updating=false;
+function showUpdate(u){const a=u&&u.available;$('updcard').style.display=a&&!updating?'':'none';
+ if(a){$('updtitle').textContent='LanShare '+a.version+' is available (you have '+myVersion+')';$('updnotes').textContent=a.notes||''}}
+async function checkUpdate(){const b=$('updbtn');b.disabled=true;b.textContent='Checking…';
+ try{const r=await (await post('/api/update/check')).json();
+  updResult(r)}
+ catch(e){alert('Could not check for updates.')}finally{b.disabled=false;b.textContent='Check for updates'}}
+function updResult(r){if(r.needs_key)$('keybtn').style.display='';if(r.error)alert(r.error);else if(!r.available)alert('LanShare is up to date (version '+r.version+').');else showUpdate({available:r.available})}
+async function setKey(){const k=prompt('Paste the GitHub key for LanShare updates (it starts with github_pat_). It is saved on this laptop only.');if(k==null||!k.trim())return;
+ try{const r=await (await fetch('/api/update/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:k.trim()})})).json();updResult(r)}catch(e){alert('Could not save the key.')}}
+async function installUpdate(){const b=$('updnow');b.disabled=true;b.textContent='Updating…';
+ try{const res=await post('/api/update/install');const r=await res.json();if(!res.ok)throw new Error(r.error||'update failed');
+  updating=true;clearInterval(ticker);$('updcard').style.display='';$('updtitle').textContent='Updated to '+r.version+'. Restarting LanShare…';$('updnotes').textContent='';b.style.display='none';
+  const t0=Date.now();(async function wait(){try{const s=await (await fetch('/api/state')).json();if(s.version===r.version)return location.reload()}catch(e){}
+   if(Date.now()-t0>30000){$('updtitle').textContent='Updated. Open LanShare again from its icon if this page does not come back.';return}setTimeout(wait,800)})()}
+ catch(e){alert(e.message);b.disabled=false;b.textContent='Update now'}}
 function addPeer(){post('/api/add-peer?ip='+encodeURIComponent($('ip').value));$('ip').value=''}
 $('recv').onchange=e=>post('/api/receiving?on='+(e.target.checked?1:0));
 async function refresh(){try{const s=await (await fetch('/api/state')).json();
- myName=s.me.name;$('me').textContent='This laptop: '+s.me.name+' · '+s.me.ip+(s.me.port!=41817?':'+s.me.port:'')+' · saving to '+s.me.dir;
+ myName=s.me.name;myVersion=s.version;if(!updating)showUpdate(s.update);$('keybtn').style.display=s.update.needs_key?'':'none';$('me').textContent='This laptop: '+s.me.name+' · '+s.me.ip+(s.me.port!=41817?':'+s.me.port:'')+' · saving to '+s.me.dir+' · v'+s.version;
  peers=s.peers;if(sel&&!peers.find(p=>p.id===sel))sel=null;
  $('nopeers').style.display=peers.length?'none':'';
  $('peers').innerHTML=peers.map(p=>`<div class="peer ${p.id===sel?'sel':''}" onclick="choose('${p.id}')">${devIcon(p.device)}<b>${esc(p.name)}<span class="muted" style="font-weight:400"> · ${p.device==='phone'?'Phone':p.device==='laptop'?'Laptop':'Device'}</span></b>${p.device==='phone'?`<button class="bbtn" onclick="event.stopPropagation();openBrowser('${p.id}')">Browse</button>`:''}<span class="dot" title="online"></span><span class="muted">${p.ip}</span></div>`).join('');
@@ -756,6 +929,8 @@ def main():
     except OSError:
         pass
     threading.Thread(target=discovery_loop, daemon=True).start()
+    if not FROZEN:
+        threading.Thread(target=update_loop, daemon=True).start()
 
     url = f"http://127.0.0.1:{a.port}/"
     print(f"LanShare running as '{STATE['name']}' on {local_ip()}:{a.port}")

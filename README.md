@@ -34,3 +34,16 @@ One file, no installs beyond Python 3.8+. Works on Windows, macOS and Linux.
 - `portable/Install LanShare.bat`: installer for the portable zip (bundles an embedded Python in `python\`, not kept in git).
 - `android/`: the Android app sources (Kotlin, Jetpack Compose, package `com.example.wifisharinglaptop`): `app/src/main` only, drop into an Android Studio project.
 - `icon/`: app icon sources (SVG, PNG, ICO).
+
+## Updates
+LanShare checks GitHub for a newer version a minute after it starts and every 6 hours, and the
+**Check for updates** button checks right away. When one is found, a banner offers **Update now**:
+LanShare downloads the new files, checks their SHA-256 against `update.json`, swaps them in
+(the previous copies are kept as `*.old`) and restarts itself on the same port.
+If the repo is ever private, an **Update key** button appears: paste a fine-grained GitHub token
+with read-only *Contents* access to this repo. It is saved in `settings.json` on that laptop only.
+
+## Releasing a change
+1. Edit `lanshare.py` and bump `VERSION` at the top.
+2. `python tools/release.py "what changed"` (rewrites `update.json`).
+3. Commit both files and push to `main`. Every laptop picks it up on its next check.

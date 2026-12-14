@@ -1,0 +1,16 @@
+{
+  "version": "1.1.0",
+  "notes": "Check for updates and Update now buttons; LanShare can update itself from GitHub.",
+  "files": {
+    "lanshare.py": {
+      "path": "lanshare.py",
+      "sha256": "59644b3e51f9f7478619793f2cc688f28cce034f6a2bab4d3785d381c41af382",
+      "size": 55873
+    },
+    "lanshare.ico": {
+      "path": "icon/lanshare.ico",
+      "sha256": "7f07a937baae78af5e75a93cddfc9508e32e4226f4be0545bb2c55a528570406",
+      "size": 4221
+    }
+  }
+}
