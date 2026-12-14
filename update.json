@@ -1,11 +1,11 @@
 {
-  "version": "1.2.0",
-  "notes": "Send whole folders (shown with file count and size, recreated on the other laptop). Trusted devices: tick 'Always accept' once and that device sends without asking.",
+  "version": "1.3.0",
+  "notes": "LanShare opens in its own app window (Edge/Chrome app mode, own taskbar icon) instead of a browser tab.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "2fd06a01ad8c17eedcdc2e8f1940d7f3d368c68ee2929db2e52ae73780bc7c2e",
-      "size": 66268
+      "sha256": "38058279ee14f670006d54175073ec681b9b7477d19566ed1c6abb73d0ec7380",
+      "size": 68491
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",

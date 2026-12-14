@@ -8,7 +8,7 @@ One file, no installs beyond Python 3.8+. Works on Windows, macOS and Linux.
 3. Start it:
    - macOS / Linux: `python3 lanshare.py`
    - Windows: `py lanshare.py` (or double-click the file)
-4. A browser tab opens at http://127.0.0.1:41817. Within ~2 seconds each laptop lists the other under "Devices on this Wi-Fi".
+4. LanShare opens in its own window (on Windows it uses Edge or Chrome in app mode, with its own taskbar icon; elsewhere a browser tab at http://127.0.0.1:41817). Within ~2 seconds each laptop lists the other under "Devices on this Wi-Fi".
 5. Click the other laptop, then drop files or whole folders on the box (or use **Choose a folder**). Files arrive in `~/Downloads/LanShare` on the receiving laptop; a folder arrives as the same folder, with its subfolders.
 6. The first time a device sends, you're asked to Accept. Leave **Always accept from this device** ticked and it won't ask again; remove it under **Trusted devices**.
 
@@ -32,7 +32,7 @@ One file, no installs beyond Python 3.8+. Works on Windows, macOS and Linux.
 ## Repository layout
 - `lanshare.py`: the laptop app (Python stdlib only, browser UI).
 - `LanShare.bat` / `LanShare.vbs`: Windows launchers (console / no console). They expect `lanshare.py` in a `LanShare\` folder next to them. Add `--name "My laptop"` to set the name others see.
-- `portable/Install LanShare.bat`: installer for the portable zip (bundles an embedded Python in `python\`, not kept in git).
+- `portable/`: the portable zip's `Install LanShare.bat`, `Start LanShare.bat` and `READ ME FIRST.txt`; the installer (bundles an embedded Python in `python\`, not kept in git).
 - `android/`: the Android app sources (Kotlin, Jetpack Compose, package `com.example.wifisharinglaptop`): `app/src/main` only, drop into an Android Studio project.
 - `icon/`: app icon sources (SVG, PNG, ICO).
 

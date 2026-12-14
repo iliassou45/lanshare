@@ -1,0 +1,7 @@
+LanShare - send files between your laptops and phone on the same Wi-Fi.
+
+To install: unzip, open the LanShare folder, double-click "Install LanShare.bat". It asks for this laptop's name, then adds LanShare to the Desktop and Start menu and starts it. If Windows asks about the firewall, click Allow (Private networks). To update later, unzip the newer version and run Install LanShare.bat again; your name is kept. It also closes the old LanShare first.
+
+Without installing: double-click "Start LanShare.bat".
+
+LanShare asks you to Accept or Decline before any files arrive. Use Rename at the top of the page to change the name.

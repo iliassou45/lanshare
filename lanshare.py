@@ -30,7 +30,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.2.0"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.3.0"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -50,6 +50,43 @@ else:
     DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 os.makedirs(DATA_DIR, exist_ok=True)
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+
+
+def _app_browsers():
+    """Chromium browsers that can show a page as its own app window (no tabs, no address bar)."""
+    if os.name != "nt":
+        return []
+    roots = [os.environ.get(k) for k in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+    rel = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"]
+    return [os.path.join(root, r) for r in rel for root in roots
+            if root and os.path.isfile(os.path.join(root, r))]
+
+
+def open_ui(url):
+    """Show LanShare in its own window (Edge/Chrome app mode); fall back to a normal browser tab."""
+    # Windows groups app windows on the taskbar by a name Edge makes from the URL's host and path
+    # (not the port), so a bare http://127.0.0.1:PORT/ would share a taskbar button with any other
+    # local app window, such as vt studio. The /lanshare path gives LanShare its own button.
+    app_url = url.rstrip("/") + "/lanshare"
+    for exe in _app_browsers():
+        try:
+            # Own profile: a separate taskbar entry, no Edge sign-in/first-run screens, and the
+            # page keeps polling (so incoming-file prompts show) even when the window is behind others.
+            subprocess.Popen([exe, f"--app={app_url}","--window-size=980,820",
+                              "--user-data-dir=" + os.path.join(
+                                  os.environ.get("LOCALAPPDATA") or DATA_DIR, "LanShare", "app-window"),
+                              "--no-first-run", "--no-default-browser-check",
+                              "--disable-background-timer-throttling",
+                              "--disable-renderer-backgrounding",
+                              "--disable-backgrounding-occluded-windows",
+                              "--disable-features=CalculateNativeWinOcclusion"],
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True)
+            return
+        except OSError:
+            continue
+    webbrowser.open(url)
 
 
 def load_settings():
@@ -138,7 +175,7 @@ def ask_user(ip, sender, files, key=None):
     print(f"  ?? {sender} ({ip}) wants to send {len(offer['files'])} file(s)")
     if no_page:                                # nobody is looking at LanShare: open it so the prompt is seen
         try:
-            webbrowser.open(f"http://127.0.0.1:{STATE['port']}/")
+            open_ui(f"http://127.0.0.1:{STATE['port']}/")
         except Exception:
             pass
     offer["event"].wait(OFFER_WAIT)
@@ -358,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"app": APP, "id": STATE["id"], "name": STATE["name"], "device": "laptop"})
         if not self.is_local():                    # the UI is only for this laptop
             return self.send_json({"error": "forbidden"}, 403)
-        if path == "/":
+        if path in ("/", "/lanshare"):         # /lanshare: the app window's address (see open_ui)
             body = PAGE.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -931,7 +968,7 @@ const ICONS={laptop:'<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d=
  unknown:'<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/>'};
 function devIcon(d){return `<svg class="dev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[d]||ICONS.unknown}</svg>`}
 function quitApp(){if(!confirm('Quit LanShare? This laptop will stop receiving files until you open it again.'))return;
- clearInterval(ticker);post('/api/quit').finally(()=>{document.body.innerHTML='<main><h1>LanShare is closed</h1><p class="muted">Open it again from the LanShare icon on the desktop. You can close this tab.</p></main>'})}
+ clearInterval(ticker);post('/api/quit').finally(()=>{document.body.innerHTML='<main><h1>LanShare is closed</h1><p class="muted">Open it again from the LanShare icon on the desktop. You can close this window.</p></main>';setTimeout(()=>window.close(),1200)})}
 const queue=[];let busy=false;
 const relOf=f=>f._rel||f.webkitRelativePath||f.name;
 const topOf=f=>{const r=relOf(f),i=r.indexOf('/');return i>0?r.slice(0,i):null};
@@ -1029,7 +1066,7 @@ def main():
     ap.add_argument("--name", help="name other devices see (default: computer name)")
     ap.add_argument("--port", type=int, default=HTTP_PORT, help=f"HTTP port (default {HTTP_PORT})")
     ap.add_argument("--dir", help="where received files are saved (default ~/Downloads/LanShare)")
-    ap.add_argument("--no-browser", action="store_true", help="don't open the browser tab")
+    ap.add_argument("--no-browser", action="store_true", help="don't open the LanShare window")
     a = ap.parse_args()
     if sys.stdout is None:      # started with pythonw (no console): keep a log next to the script
         log = open(os.path.join(DATA_DIR, "lanshare.log"), "a", buffering=1, encoding="utf-8")
@@ -1045,7 +1082,7 @@ def main():
     running = already_running([a.port] + ([last_port] if last_port and last_port != a.port else []))
     if running:                 # opened the shortcut twice: just show the one that's running
         if not a.no_browser:
-            webbrowser.open(f"http://127.0.0.1:{running}/")
+            open_ui(f"http://127.0.0.1:{running}/")
         print(f"LanShare is already running on port {running}")
         return
     saved = load_settings()
@@ -1085,7 +1122,7 @@ def main():
     print(f"  open {url}   (Ctrl+C to quit)")
     print(f"  received files -> {STATE['dir']}")
     if not a.no_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.6, lambda: open_ui(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
