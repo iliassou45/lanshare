@@ -7,12 +7,16 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Android 17+: without this, the phone can't see or reach any device on the Wi-Fi -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- "Let laptops browse this phone": read photos and videos (only while the user has it switched on) -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <!-- lets a received .apk be handed to the package installer -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Android 12+: LanShare's own updates may install without the Install prompt -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <!-- "X wants to send you files" notification while LanShare is in the background -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -38,6 +42,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- result of a self-update (see Updater.kt) -->
+        <receiver android:name=".InstallResultReceiver" android:exported="false" />
     </application>
 
 </manifest>
