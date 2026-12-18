@@ -104,12 +104,25 @@ class LanShare(private val context: Context) {
     /** Kept across restarts, so laptops that "always accept" this phone still recognise it. */
     val id: String = prefs.getString("device_id", null)
         ?: UUID.randomUUID().toString().replace("-", "").take(12).also { prefs.edit().putString("device_id", it).apply() }
-    val name: String = deviceName()
+    /** Shown to other devices: the name set in Settings, otherwise the phone's own name. */
+    var name by mutableStateOf(prefs.getString("name", null) ?: deviceName())
+        private set
+    fun rename(new: String) {
+        val n = new.filter { it.code >= 32 }.trim().take(40)
+        prefs.edit().apply { if (n.isEmpty()) remove("name") else putString("name", n) }.apply()
+        name = n.ifEmpty { deviceName() }
+    }
+    /** "system", "light" or "dark". */
+    var theme by mutableStateOf(prefs.getString("theme", null) ?: "system")
+        private set
+    fun updateTheme(t: String) { theme = t; prefs.edit().putString("theme", t).apply() }
     var port by mutableStateOf(HTTP_PORT)
         private set
     var myIp by mutableStateOf("")
         private set
-    var receiving by mutableStateOf(true)
+    var receiving by mutableStateOf(prefs.getBoolean("receiving", true))
+        private set
+    fun updateReceiving(on: Boolean) { receiving = on; prefs.edit().putBoolean("receiving", on).apply() }
     /** When on, LanShare laptops on this Wi-Fi may list and download this phone's photos, videos and received files. */
     var browsable by mutableStateOf(prefs.getBoolean("browsable", false))
         private set
