@@ -1,8 +1,19 @@
-# LanShare — laptop-to-laptop file sharing over Wi-Fi
+# LanShare: send files between your laptops and phones over Wi-Fi
 
-One file, no installs beyond Python 3.8+. Works on Windows, macOS and Linux.
+No internet, no account: files go straight from one device to the other.
 
-## Run it (do this on BOTH laptops)
+## Install
+| | |
+|---|---|
+| **Android phone** (Android 11 or newer) | On the phone, open **[LanShare.apk](https://github.com/iliassou45/lanshare/releases/latest/download/LanShare.apk)**. When Android asks, allow your browser to install apps, then tap Install. |
+| **Windows laptop** | Download **[LanShare-Portable.zip](https://github.com/iliassou45/lanshare/releases/latest/download/LanShare-Portable.zip)**, unzip it and double-click `Install LanShare.bat`. Python is included. Windows may warn about an unknown publisher: More info > Run anyway. |
+| **Mac, Linux, or Windows with Python** | Download `lanshare.py` and run it, see below. |
+
+Open LanShare on both devices, on the same Wi-Fi. After that, both the laptop and the phone app update themselves from this page.
+
+**Had the older phone app?** It had a different internal name, so the new one installs next to it. Uninstall the old one; received files stay in Downloads/LanShare.
+
+## Run it with your own Python (do this on both laptops)
 1. Make sure Python 3 is installed (`python3 --version`; on Windows `py --version`, or get it from python.org).
 2. Copy `lanshare.py` to each laptop.
 3. Start it:
@@ -15,25 +26,33 @@ One file, no installs beyond Python 3.8+. Works on Windows, macOS and Linux.
 **Windows:** when the firewall asks, allow Python on **Private networks**.
 **macOS:** allow incoming connections if prompted.
 
+## What it can do
+- Files and whole folders, with their subfolders.
+- If the Wi-Fi drops, it continues by itself where it stopped. **Cancel** stops a transfer, **Try again** restarts a failed one.
+- **History** of sent and received files, with Open and Show in folder. It is kept after a restart.
+- Windows: an icon next to the clock and a notification when files arrive. At the bottom of the page you can turn on **Start LanShare when Windows starts** and the right-click **Send to > LanShare** menu (on Windows 11 under "Show more options"). Both are plain shortcuts; nothing is written to the registry.
+
 ## If the other laptop doesn't show up
 - Both laptops must be on the same Wi-Fi network (not a guest network; guest Wi-Fi often isolates devices).
 - Open "Not showing up? Add by IP" and type the other laptop's IP (shown at the top of its LanShare page).
 - Ports used: TCP 41817 (transfers) and UDP 41818 (discovery).
+- A VPN can block it. Disconnect the VPN, or allow local network (LAN) connections in its settings.
 
 ## Options
-`--name "Zari's Mac"`  name others see · `--dir PATH` where to save · `--port N` · `--no-browser`
+`--name "Zari's Mac"`  name others see · `--dir PATH` where to save · `--port N` · `--no-browser` · `--send FILE...` opens LanShare with these files ready to send
 
 ## How it works
 - Discovery: every 2 s each laptop broadcasts a small UDP "hello" on port 41818; peers answer directly.
 - Transfer: the file is streamed over a plain TCP/HTTP connection straight to the other laptop's disk in 1 MB chunks. Speed is limited only by your Wi-Fi (on one machine it does ~175 MB/s).
 - The control page only answers this laptop (127.0.0.1); other devices can only push files. Uncheck "Accept files" to refuse incoming files. Meant for a trusted home network: there is no encryption or pairing yet.
-- Phones later: the same protocol (UDP hello + `PUT /upload?name=…`) can be spoken by a Flutter phone app.
+- Continuing: each file gets a random id (`tid`). After a break the sender asks `GET /partial?tid=…` how much arrived and uploads the rest with `offset=…`. An unfinished file is deleted after two days, or at once when the sender cancels (`POST /discard?tid=…`).
 
 ## Repository layout
 - `lanshare.py`: the laptop app (Python stdlib only, browser UI).
 - `LanShare.bat` / `LanShare.vbs`: Windows launchers (console / no console). They expect `lanshare.py` in a `LanShare\` folder next to them. Add `--name "My laptop"` to set the name others see.
 - `portable/`: the portable zip's `Install LanShare.bat`, `Start LanShare.bat` and `READ ME FIRST.txt`; the installer (bundles an embedded Python in `python\`, not kept in git).
-- `android/`: the Android app sources (Kotlin, Jetpack Compose, package `com.example.wifisharinglaptop`): `app/src/main` only, drop into an Android Studio project.
+- `android/`: the Android app (Kotlin, Jetpack Compose), a complete Android Studio project. App id `io.github.iliassou45.lanshare`.
+- `tools/release.py`: writes `update.json` and `phone.json`, and builds the portable zip.
 - `icon/`: app icon sources (SVG, PNG, ICO).
 
 ## Updates
@@ -44,7 +63,17 @@ LanShare downloads the new files, checks their SHA-256 against `update.json`, sw
 If the repo is ever private, an **Update key** button appears: paste a fine-grained GitHub token
 with read-only *Contents* access to this repo. It is saved in `settings.json` on that laptop only.
 
+The phone app works the same way with `phone.json`: it downloads the new APK from the GitHub release, checks
+its SHA-256 and hands it to Android. Android only accepts it when it is signed with the same key.
+
 ## Releasing a change
+Laptop:
 1. Edit `lanshare.py` and bump `VERSION` at the top.
 2. `python tools/release.py "what changed"` (rewrites `update.json`).
 3. Commit both files and push to `main`. Every laptop picks it up on its next check.
+
+Phone:
+1. Raise `versionCode` and `versionName` in `android/app/build.gradle.kts`.
+2. Build the signed APK with `gradlew assembleRelease`. The signing key is not in this repo: `android/keystore.properties` (ignored by git) points to it.
+3. `python tools/release.py --phone LanShare.apk "what changed"` (rewrites `phone.json`).
+4. Create the GitHub release `v<versionName>` with `LanShare.apk` and `LanShare-Portable.zip`, and only then push `phone.json` to `main`.

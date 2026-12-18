@@ -1,11 +1,11 @@
 {
-  "version": "1.3.0",
-  "notes": "LanShare opens in its own app window (Edge/Chrome app mode, own taskbar icon) instead of a browser tab.",
+  "version": "1.4.0",
+  "notes": "Continues by itself after the Wi-Fi drops, with Cancel and Try again. History is kept after a restart, with Open buttons. Icon next to the clock, notifications, start with Windows and right-click Send to. Rename is remembered.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "38058279ee14f670006d54175073ec681b9b7477d19566ed1c6abb73d0ec7380",
-      "size": 68491
+      "sha256": "2a171ab1ee54db01dc21f44d2090a8b9db5f5b802460ddaa2dc3e360cb862327",
+      "size": 104775
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",

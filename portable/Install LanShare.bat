@@ -22,7 +22,7 @@ rem Close a LanShare that is already running (older versions too) so its files c
 powershell -NoProfile -Command "foreach($p in 41817,41819,41821){ try { Invoke-WebRequest -UseBasicParsing -Method Post -TimeoutSec 2 ('http://127.0.0.1:'+$p+'/api/quit') | Out-Null } catch {} }"
 timeout /t 2 /nobreak >nul
 :copy
-robocopy "%SRC%." "%DEST%" /E /XF settings.json lanshare.port lanshare.log "Install LanShare.bat" /NFL /NDL /NJH /NJS /NP >nul
+robocopy "%SRC%." "%DEST%" /E /XF settings.json lanshare.port lanshare.log history.json partials.json "Install LanShare.bat" /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 (
   echo Copying failed. Close LanShare and try again.
   pause
