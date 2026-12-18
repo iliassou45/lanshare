@@ -30,7 +30,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.4.0"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.5.0"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -1512,125 +1512,354 @@ def update_loop():
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>LanShare</title>
 <link rel="icon" href="/favicon.ico">
+<script>
+// Theme before first paint: "system" (default), "light" or "dark", remembered on this laptop.
+(function(){const m=matchMedia('(prefers-color-scheme: dark)'),pick=()=>{const t=localStorage.getItem('theme')||'system';
+ document.documentElement.dataset.theme=t==='system'?(m.matches?'dark':'light'):t};pick();m.addEventListener('change',pick);window.applyTheme=pick})();
+</script>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--ink:#1c1f24;--mute:#6b7280;--line:#e3e6ea;--acc:#2563eb;--ok:#16a34a;--bad:#dc2626}
-@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1a1e24;--ink:#e8eaed;--mute:#9aa3ad;--line:#2a3038;--acc:#5b8def}}
-*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--ink)}
-main{max-width:760px;margin:0 auto;padding:24px 16px}h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:0 0 10px;color:var(--mute);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
-.sub{color:var(--mute);margin-bottom:20px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
-.peer{display:flex;align-items:center;gap:12px;padding:10px;border:2px solid var(--line);border-radius:10px;margin-bottom:8px;cursor:pointer}
-.peer.sel{border-color:var(--acc)}.dev{width:26px;height:26px;color:var(--acc);flex:none}.peer b{flex:1}.dot{width:10px;height:10px;border-radius:50%;background:var(--ok)}
-.muted{color:var(--mute);font-size:13px}#drop{border:2px dashed var(--line);border-radius:12px;padding:28px;text-align:center;cursor:pointer}
-#drop.over{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 8%,transparent)}
-button{font:inherit;padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
-input{font:inherit;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:160px}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.job{padding:8px 0;border-bottom:1px solid var(--line)}
-.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:6px}.bar i{display:block;height:100%;background:var(--acc);width:0}
-.done .bar i{background:var(--ok)}.err{color:var(--bad)}
-.staged{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)}.staged b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
-.x{padding:2px 9px;line-height:1.2}.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}.primary:disabled{opacity:.45;cursor:default}
-#ask{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:center;justify-content:center;padding:16px;z-index:10}#ask.on{display:flex}
-#ask .card{max-width:460px;width:100%;margin:0;box-shadow:0 12px 40px rgba(0,0,0,.3);border:2px solid var(--acc)}#ask ul{margin:8px 0 14px;padding-left:18px;max-height:180px;overflow:auto}
-#modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;padding:16px}#modal.on{display:flex}
-#modal .card{max-width:440px;width:100%;margin:0;box-shadow:0 12px 40px rgba(0,0,0,.3)}#modal ul{margin:8px 0 14px;padding-left:18px;max-height:180px;overflow:auto}
-#browser{position:fixed;inset:0;background:var(--bg);display:none;flex-direction:column;z-index:5}#browser.on{display:flex}
-#browser header{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--card);flex-wrap:wrap}
-#browser header b{flex:1;min-width:120px}.tab.on{background:var(--acc);border-color:var(--acc);color:#fff}
-#grid{flex:1;overflow:auto;padding:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;align-content:start;grid-auto-rows:max-content}
-.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
-.tile .th{aspect-ratio:1;flex:none;width:100%;background:var(--line);display:flex;align-items:center;justify-content:center;cursor:pointer;position:relative;color:var(--mute);font-size:13px;overflow:hidden}
+:root{color-scheme:light;--bg:#f4f6f9;--panel:#fff;--side:#fafbfc;--ink:#0f172a;--ink2:#334155;--mute:#64748b;--line:#e4e7ec;--line2:#f0f2f5;
+ --acc:#2563eb;--acc-soft:#eaf1fe;--ok:#16a34a;--ok-soft:#dcfce7;--bad:#dc2626;--bad-soft:#fee2e2;
+ --shadow:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06);--shadow-lg:0 24px 60px rgba(15,23,42,.28)}
+html[data-theme=dark]{color-scheme:dark;--bg:#0b0f15;--panel:#121821;--side:#0e131a;--ink:#e7ebf1;--ink2:#c3cbd7;--mute:#8b97a9;--line:#232c38;--line2:#19212b;
+ --acc:#5b8def;--acc-soft:#162540;--ok:#22c55e;--ok-soft:#0f2f1c;--bad:#f87171;--bad-soft:#341619;--shadow:0 1px 2px rgba(0,0,0,.4);--shadow-lg:0 24px 60px rgba(0,0,0,.6)}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;display:flex;overflow:hidden;font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}
+svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+/* ---- sidebar */
+#side{width:236px;flex:none;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:18px 12px 14px}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 10px 20px;font-weight:700;font-size:16.5px;letter-spacing:-.01em}
+.brand img{width:30px;height:30px;border-radius:8px}
+nav{display:flex;flex-direction:column;gap:2px}
+nav a{display:flex;align-items:center;gap:11px;padding:9px 11px;border-radius:9px;color:var(--ink2);text-decoration:none;font-weight:500;cursor:pointer;user-select:none}
+nav a:hover{background:var(--line2)}nav a.on{background:var(--acc-soft);color:var(--acc)}
+.badge{margin-left:auto;min-width:20px;text-align:center;background:var(--acc);color:#fff;border-radius:10px;font-size:11px;font-weight:600;padding:0 6px;line-height:19px}
+.badge.dot{min-width:8px;width:8px;height:8px;padding:0;border-radius:50%}
+.side-foot{margin-top:auto;border-top:1px solid var(--line);padding:14px 10px 0;display:flex;flex-direction:column;gap:10px}
+.me b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.me span{font-size:12.5px;color:var(--mute)}
+.recvline{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;color:var(--ink2)}
+.ver{font-size:11.5px;color:var(--mute)}
+/* ---- top bar and views */
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+header.top{height:62px;flex:none;display:flex;align-items:center;gap:12px;padding:0 26px;border-bottom:1px solid var(--line);background:var(--panel)}
+header.top h1{font-size:18px;font-weight:650;margin:0;flex:1;letter-spacing:-.01em}
+.search{position:relative;width:min(340px,38vw)}
+#q{width:100%;font:inherit;padding:8px 58px 8px 36px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);outline:none}
+#q:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 20%,transparent)}
+.search svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--mute);width:16px;height:16px}
+.search kbd{position:absolute;right:9px;top:50%;transform:translateY(-50%);font-family:inherit;font-size:11px;line-height:1;color:var(--mute);border:1px solid var(--line);border-radius:5px;padding:3px 5px;background:var(--panel)}
+.icon-btn{width:38px;height:38px;display:grid;place-items:center;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink2);cursor:pointer;padding:0}
+.icon-btn:hover{background:var(--line2)}
+.view{flex:1;overflow:auto;padding:24px 26px 40px;display:none}.view.on{display:block}
+.wrap{max-width:1080px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+.grid2{display:grid;grid-template-columns:minmax(0,.95fr) minmax(0,1.25fr);gap:18px;align-items:start}
+@media (max-width:920px){.grid2{grid-template-columns:1fr}#side{width:68px}#side .lbl,.brand span,.side-foot{display:none}nav a{justify-content:center}.badge{position:absolute;margin:-22px 0 0 22px}}
+/* ---- cards and controls */
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:var(--shadow)}
+.card h2{font-size:12.5px;font-weight:650;color:var(--mute);text-transform:uppercase;letter-spacing:.06em;margin:0 0 14px;display:flex;align-items:center;gap:8px}
+.card h2 .sp{flex:1}
+.muted{color:var(--mute);font-size:13px}.err{color:var(--bad)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button{font:inherit;font-weight:500;padding:8px 14px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap}
+button:hover{background:var(--line2)}button:disabled{opacity:.5;cursor:default}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.primary{background:var(--acc);border-color:var(--acc);color:#fff}.primary:hover{background:var(--acc);filter:brightness(1.07)}
+.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 35%,var(--line))}.danger:hover{background:var(--bad-soft)}
+.bbtn{padding:4px 11px;font-size:12.5px;border-radius:8px}.x{padding:3px 8px;font-size:12px;border-radius:7px;color:var(--mute)}
+input[type=text],input[type=password],input:not([type]){font:inherit;padding:8px 11px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--ink);outline:none;min-width:0}
+input[type=text]:focus,input[type=password]:focus,input:not([type]):focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 20%,transparent)}
+input.sw{appearance:none;-webkit-appearance:none;width:40px;height:23px;border-radius:12px;background:color-mix(in srgb,var(--mute) 40%,var(--line));position:relative;cursor:pointer;transition:background .2s;flex:none;margin:0}
+input.sw::after{content:"";position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:left .2s}
+input.sw:checked{background:var(--acc)}input.sw:checked::after{left:20px}
+input[type=checkbox]:not(.sw){accent-color:var(--acc);width:16px;height:16px;margin:0}
+/* ---- devices */
+.peer{display:flex;align-items:center;gap:12px;padding:11px 12px;border:1px solid var(--line);border-radius:12px;margin-bottom:8px;cursor:pointer;transition:border-color .15s,background .15s}
+.peer:hover{border-color:color-mix(in srgb,var(--acc) 45%,var(--line))}
+.peer.sel{border-color:var(--acc);background:var(--acc-soft);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 14%,transparent)}
+.avatar{width:40px;height:40px;border-radius:11px;background:var(--acc-soft);color:var(--acc);display:grid;place-items:center;flex:none}
+.peer.sel .avatar{background:var(--acc);color:#fff}
+.dev{width:22px;height:22px}
+.pinfo{flex:1;min-width:0}.pinfo b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.pinfo span{font-size:12.5px;color:var(--mute)}
+.online{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);flex:none}
+.empty{text-align:center;padding:26px 10px;color:var(--mute)}
+.empty .ic{width:46px;height:46px;border-radius:12px;background:var(--line2);display:grid;place-items:center;margin:0 auto 10px;color:var(--mute)}
+.spin{animation:spin 1.6s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+details summary{cursor:pointer;color:var(--mute);font-size:13px;margin-top:6px}
+/* ---- send */
+#drop{border:1.5px dashed color-mix(in srgb,var(--mute) 45%,transparent);border-radius:14px;padding:30px 20px;text-align:center;cursor:pointer;background:var(--bg);transition:border-color .15s,background .15s}
+#drop:hover,#drop.over{border-color:var(--acc);background:var(--acc-soft)}
+.drop-ic{width:50px;height:50px;border-radius:14px;background:var(--acc-soft);color:var(--acc);display:grid;place-items:center;margin:0 auto 12px}
+#drop:hover .drop-ic,#drop.over .drop-ic{background:var(--acc);color:#fff}
+#drop b{display:block;font-size:15px;margin-bottom:2px}
+.staged{display:flex;align-items:center;gap:10px;padding:8px 2px;border-bottom:1px solid var(--line2)}
+.staged b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+#stagebox{margin-top:14px;border:1px solid var(--line);border-radius:12px;padding:10px 14px 14px}
+/* ---- transfers */
+.job{padding:12px 0;border-bottom:1px solid var(--line2)}.job:last-child{border-bottom:0}
+.bar{height:6px;background:var(--line2);border-radius:4px;overflow:hidden;margin-top:8px}
+.bar i{display:block;height:100%;background:var(--acc);width:0;border-radius:4px;transition:width .3s}
+.done .bar i{background:var(--ok)}
+/* ---- history */
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{padding:5px 13px;border-radius:999px;font-size:13px;font-weight:500}
+.chip.on{background:var(--ink);color:var(--panel);border-color:var(--ink)}
+.hday{font-size:12px;font-weight:650;color:var(--mute);text-transform:uppercase;letter-spacing:.06em;margin:18px 10px 4px}
+.hday:first-child{margin-top:4px}
+.hrow{display:flex;align-items:center;gap:14px;padding:9px 10px;border-radius:11px}
+.hrow:hover{background:var(--line2)}
+.ft{--c:#64748b;width:40px;height:40px;border-radius:10px;display:grid;place-items:center;flex:none;background:color-mix(in srgb,var(--c) 14%,transparent);color:var(--c);font-size:10.5px;font-weight:700;letter-spacing:.02em}
+html[data-theme=dark] .ft{background:color-mix(in srgb,var(--c) 24%,transparent);color:color-mix(in srgb,var(--c) 55%,#fff)}
+.ft.photo{--c:#0284c7}.ft.video{--c:#db2777}.ft.audio{--c:#7c3aed}.ft.doc{--c:#4f46e5}.ft.zip{--c:#d97706}.ft.app{--c:#059669}.ft.folder{--c:#ca8a04}
+.hmain{flex:1;min-width:0}.hmain b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hmain span{font-size:12.5px;color:var(--mute)}
+.dirin{color:var(--ok)}.dirout{color:var(--acc)}
+.hact{display:flex;gap:6px;opacity:.85}.hrow:hover .hact{opacity:1}
+mark{background:color-mix(in srgb,#facc15 45%,transparent);color:inherit;border-radius:3px;padding:0 1px}
+/* ---- settings */
+.set{display:flex;align-items:center;gap:16px;padding:14px 0;border-top:1px solid var(--line2)}
+.card h2+.set{border-top:0;padding-top:4px}
+.set .lbl{flex:1;min-width:0}.set .lbl b{display:block;font-weight:600}.set .lbl span{color:var(--mute);font-size:12.5px;overflow-wrap:anywhere}
+.seg{display:inline-flex;background:var(--bg);border:1px solid var(--line);border-radius:11px;padding:3px;gap:2px}
+.seg button{border:0;background:none;padding:6px 13px;border-radius:8px;color:var(--ink2)}
+.seg button.on{background:var(--panel);color:var(--ink);box-shadow:var(--shadow)}
+html[data-theme=dark] .seg button.on{background:var(--line)}
+/* ---- dialogs, toasts, phone browser */
+.overlay{position:fixed;inset:0;background:rgba(15,23,42,.5);backdrop-filter:blur(3px);display:none;align-items:center;justify-content:center;padding:16px;z-index:20}
+.overlay.on{display:flex}
+.dialog{background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow-lg);width:100%;max-width:470px;padding:22px 24px;animation:pop .16s ease-out}
+.dialog h3{margin:0 0 8px;font-size:17px;font-weight:650}
+.dialog ul{margin:10px 0 14px;padding-left:20px;max-height:190px;overflow:auto}
+.dialog .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+#ask .dialog{border-top:4px solid var(--acc)}
+@keyframes pop{from{transform:scale(.97);opacity:0}to{transform:none;opacity:1}}
+#toasts{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:40;align-items:flex-end}
+.toast{background:var(--ink);color:var(--panel);padding:11px 15px;border-radius:11px;box-shadow:var(--shadow-lg);font-size:13.5px;max-width:420px;animation:pop .16s ease-out}
+.toast.bad{background:var(--bad);color:#fff}
+#browser{position:fixed;inset:0;background:var(--bg);display:none;flex-direction:column;z-index:15}#browser.on{display:flex}
+#browser header{display:flex;align-items:center;gap:8px;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
+#browser header b{flex:1;min-width:120px;font-size:16px}.tab.on{background:var(--acc);border-color:var(--acc);color:#fff}
+#grid{flex:1;overflow:auto;padding:18px 20px;display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:14px;align-content:start;grid-auto-rows:max-content}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.tile .th{aspect-ratio:1;flex:none;width:100%;background:var(--line2);display:flex;align-items:center;justify-content:center;cursor:pointer;position:relative;color:var(--mute);font-size:13px;overflow:hidden}
 .tile .th img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.tile .play{position:absolute;color:#fff;font-size:30px;text-shadow:0 1px 6px rgba(0,0,0,.6)}
-.tile .meta{padding:6px 8px;font-size:12px;display:flex;align-items:center;gap:6px}.tile .meta span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tile .meta{padding:7px 9px;font-size:12px;display:flex;align-items:center;gap:6px}.tile .meta span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tile .meta a{text-decoration:none;color:var(--acc);font-size:15px}#bmsg{padding:24px 16px;text-align:center;grid-column:1/-1}
-.bbtn{padding:3px 10px;font-size:13px}
-</style></head><body><main>
-<div class="row" style="justify-content:space-between"><h1 style="display:flex;align-items:center;gap:10px"><img src="/favicon.ico" width="32" height="32" alt="">LanShare</h1><div class="row"><button onclick="checkUpdate()" id="updbtn" title="Look for a newer LanShare on GitHub">Check for updates</button><button onclick="setKey()" id="keybtn" style="display:none" title="Paste the GitHub key that lets this laptop download updates">Update key</button><button onclick="quitApp()" title="Stop LanShare on this laptop">Quit LanShare</button></div></div>
-<div class="card" id="updcard" style="display:none;border-color:var(--acc)"><div class="row" style="justify-content:space-between"><div><b id="updtitle"></b><div class="muted" id="updnotes"></div></div><button class="primary" id="updnow" onclick="installUpdate()">Update now</button></div></div><div class="sub"><span id="me">…</span> <button class="bbtn" onclick="renameMe()" title="Change the name other devices see">Rename</button></div>
-<div class="card" id="setupcard" style="display:none;border-color:var(--acc)"><b>Make LanShare easier to use</b>
-<div class="muted" style="margin:4px 0 10px">Start it with Windows, so this laptop can always receive, and add it to the right-click "Send to" menu. You can change both at the bottom of this page.</div>
-<div class="row" style="justify-content:flex-end"><button onclick="post('/api/windows').then(refresh)">Not now</button><button class="primary" id="setupbtn" onclick="setupAll()">Turn on both</button></div></div>
-<div class="card"><h2>Devices on this Wi-Fi</h2><div id="peers"></div>
-<div class="muted" id="nopeers">Looking for other devices… open LanShare on the other laptop or phone too.</div>
-<details style="margin-top:10px"><summary class="muted">Not showing up? Add by IP</summary>
-<div class="row" style="margin-top:8px"><input id="ip" placeholder="192.168.1.23 or IP:port"><button onclick="addPeer()">Add</button></div></details></div>
-<div class="card"><h2>Send</h2><div id="drop">Drop files or folders here, click to choose files, or paste with Ctrl+V<br><span class="muted" id="target">Pick a device above first</span></div>
-<input type="file" id="pick" multiple hidden><input type="file" id="pickdir" webkitdirectory multiple hidden>
-<div class="row" style="margin-top:8px"><button onclick="$('pick').click()">Choose files</button><button onclick="$('pickdir').click()">Choose a folder</button></div>
-<div id="stagebox" style="display:none;margin-top:12px"><div class="row" style="justify-content:space-between"><b id="stagehdr">Ready to send</b><button class="x" onclick="clearStaged()">Clear</button></div>
-<div id="stagelist"></div><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="primary" id="sendbtn" onclick="askSend()">Send</button></div></div>
-<div id="jobs"></div></div>
+::-webkit-scrollbar{width:11px;height:11px}::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--mute) 35%,transparent);border-radius:8px;border:3px solid transparent;background-clip:padding-box}
+</style></head><body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="m22 2-7 20-4-9-9-4z"/></symbol>
+<symbol id="i-hist" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></symbol>
+<symbol id="i-set" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></symbol>
+<symbol id="i-radar" viewBox="0 0 24 24"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16.1a5 5 0 0 1 7 0"/><path d="M1.4 9a16 16 0 0 1 21.2 0"/><circle cx="12" cy="20" r="1"/></symbol>
+<symbol id="i-in" viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></symbol>
+<symbol id="i-out" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+<symbol id="i-power" viewBox="0 0 24 24"><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><path d="M12 2v10"/></symbol>
+</defs></svg>
+<aside id="side">
+ <div class="brand"><img src="/favicon.ico" alt=""><span>LanShare</span></div>
+ <nav>
+  <a data-v="share" class="on" onclick="go('share')"><svg class="i"><use href="#i-send"/></svg><span class="lbl">Share</span><span class="badge" id="b-share" style="display:none"></span></a>
+  <a data-v="history" onclick="go('history')"><svg class="i"><use href="#i-hist"/></svg><span class="lbl">History</span><span class="badge" id="b-history" style="display:none"></span></a>
+  <a data-v="settings" onclick="go('settings')"><svg class="i"><use href="#i-set"/></svg><span class="lbl">Settings</span><span class="badge dot" id="b-settings" style="display:none"></span></a>
+ </nav>
+ <div class="side-foot">
+  <div class="me"><b id="myname">…</b><span id="myip"></span></div>
+  <label class="recvline">Accept files <input type="checkbox" class="sw" id="recv" checked></label>
+  <div class="ver" id="myver"></div>
+ </div>
+</aside>
+<div id="main">
+ <header class="top"><h1 id="vtitle">Share</h1>
+  <div class="search" id="searchbox"><svg class="i"><use href="#i-search"/></svg><input id="q" placeholder="Search devices" autocomplete="off" spellcheck="false"><kbd>Ctrl K</kbd></div>
+  <button class="icon-btn" id="themebtn" onclick="cycleTheme()" title="Theme"><svg class="i"><use href="#i-moon"/></svg></button>
+ </header>
+
+ <section class="view on" id="v-share"><div class="wrap">
+  <div class="card" id="updcard" style="display:none;border-color:var(--acc)"><div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div><b id="updtitle"></b><div class="muted" id="updnotes"></div></div><button class="primary" id="updnow" onclick="installUpdate()">Update now</button></div></div>
+  <div class="card" id="setupcard" style="display:none"><div class="row" style="flex-wrap:nowrap;gap:16px"><div style="flex:1"><b>Make LanShare easier to use</b>
+   <div class="muted">Start it with Windows so this laptop can always receive, and add it to the right-click "Send to" menu. You can change both in Settings.</div></div>
+   <button onclick="post('/api/windows').then(refresh)">Not now</button><button class="primary" id="setupbtn" onclick="setupAll()">Turn on both</button></div></div>
+  <div class="grid2">
+   <div class="card"><h2>Devices on this Wi-Fi<span class="sp"></span><span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500" id="pcount"></span></h2>
+    <div id="peers"></div>
+    <div class="empty" id="nopeers"><div class="ic"><svg class="i spin" style="animation-duration:3s"><use href="#i-radar"/></svg></div><b style="color:var(--ink)">Looking for devices…</b><div class="muted">Open LanShare on your other laptop or phone. Both must be on the same Wi-Fi.</div></div>
+    <div class="empty" id="nomatch" style="display:none">No device matches your search.</div>
+    <details><summary>Not showing up? Add by IP address</summary>
+     <div class="row" style="margin-top:10px;flex-wrap:nowrap"><input id="ip" placeholder="192.168.1.23 or IP:port" style="flex:1" onkeydown="if(event.key==='Enter')addPeer()"><button onclick="addPeer()">Add</button></div></details>
+   </div>
+   <div class="card"><h2>Send</h2>
+    <div id="drop"><div class="drop-ic"><svg class="i" style="width:24px;height:24px"><use href="#i-up"/></svg></div><b>Drop files or folders here</b><span class="muted">or click to choose files · paste with Ctrl+V</span><div class="muted" id="target" style="margin-top:8px;font-weight:500"></div></div>
+    <input type="file" id="pick" multiple hidden><input type="file" id="pickdir" webkitdirectory multiple hidden>
+    <div class="row" style="margin-top:12px"><button onclick="$('pick').click()"><svg class="i"><use href="#i-file"/></svg>Choose files</button><button onclick="$('pickdir').click()"><svg class="i"><use href="#i-folder"/></svg>Choose a folder</button></div>
+    <div id="stagebox" style="display:none"><div class="row" style="justify-content:space-between;margin-bottom:4px"><b id="stagehdr">Ready to send</b><button class="x" onclick="clearStaged()">Clear all</button></div>
+     <div id="stagelist" style="max-height:240px;overflow:auto"></div><div class="row" style="justify-content:flex-end;margin-top:12px"><button class="primary" id="sendbtn" onclick="askSend()">Send</button></div></div>
+   </div>
+  </div>
+  <div class="card" id="xfercard" style="display:none"><h2>Transfers<span class="sp"></span><button class="bbtn" id="clrdone" onclick="clearDone()" style="text-transform:none;letter-spacing:0">Clear finished</button></h2><div id="incoming"></div><div id="jobs"></div></div>
+ </div></section>
+
+ <section class="view" id="v-history"><div class="wrap"><div class="card">
+  <div class="row" style="justify-content:space-between;margin-bottom:6px">
+   <div class="chips" id="chips"></div>
+   <div class="row"><button class="bbtn" onclick="post('/api/open-folder')"><svg class="i" style="width:15px;height:15px"><use href="#i-folder"/></svg>Open received folder</button><button class="bbtn" id="hclear" onclick="clearHistory()">Clear history</button></div>
+  </div>
+  <div id="received"></div>
+ </div></div></section>
+
+ <section class="view" id="v-settings"><div class="wrap" style="max-width:760px">
+  <div class="card"><h2>This laptop</h2>
+   <div class="set"><div class="lbl"><b>Name</b><span>What other devices see in their list.</span></div><input id="nameinp" style="width:220px" maxlength="40" onkeydown="if(event.key==='Enter')saveName()"><button onclick="saveName()">Save</button></div>
+   <div class="set"><div class="lbl"><b>Accept files</b><span>Other devices can send files to this laptop. You are asked first, unless the device is trusted.</span></div><input type="checkbox" class="sw" id="recv2" onchange="setRecv(this.checked)"></div>
+   <div class="set"><div class="lbl"><b>Save received files to</b><span id="savedir"></span></div><button onclick="post('/api/open-folder')">Open</button></div>
+   <div class="set"><div class="lbl"><b>Network address</b><span id="netaddr"></span></div></div>
+  </div>
+  <div class="card"><h2>Appearance</h2>
+   <div class="set"><div class="lbl"><b>Theme</b><span>System follows your Windows light or dark setting.</span></div>
+    <div class="seg" id="themeseg"><button data-t="system" onclick="setTheme('system')">System</button><button data-t="light" onclick="setTheme('light')">Light</button><button data-t="dark" onclick="setTheme('dark')">Dark</button></div></div>
+  </div>
+  <div class="card" id="wincard" style="display:none"><h2>Windows</h2>
+   <div class="set"><div class="lbl"><b>Start with Windows</b><span>Runs quietly next to the clock, so this laptop can always receive.</span></div><input type="checkbox" class="sw" id="w-autostart" onchange="setWin('autostart',this.checked)"></div>
+   <div class="set"><div class="lbl"><b>Right-click "Send to" menu</b><span>On Windows 11: Show more options, then Send to, then LanShare.</span></div><input type="checkbox" class="sw" id="w-sendto" onchange="setWin('sendto',this.checked)"></div>
+  </div>
+  <div class="card"><h2>Trusted devices</h2>
+   <div class="muted" style="margin-bottom:4px">Files from these devices arrive without asking. Tick "Always accept" in the incoming-files window to add one.</div>
+   <div id="trusted"></div><div class="muted" id="notrust" style="padding:10px 0 2px">No trusted devices yet.</div>
+  </div>
+  <div class="card"><h2>Updates</h2>
+   <div class="set"><div class="lbl"><b>LanShare <span id="setver" style="display:inline;color:inherit;font-size:inherit"></span></b><span id="updstate">Updates come from GitHub and install with one click.</span></div><button onclick="checkUpdate()" id="updbtn">Check for updates</button></div>
+   <div class="set" id="keyrow" style="display:none"><div class="lbl"><b>GitHub key</b><span>Only needed if the LanShare repository is private.</span></div><input id="keyinp" type="password" placeholder="github_pat_…" style="width:200px"><button onclick="setKey()">Save</button></div>
+  </div>
+  <div class="card"><h2>LanShare</h2>
+   <div class="set"><div class="lbl"><b>Quit LanShare</b><span>This laptop stops receiving files until you open LanShare again.</span></div><button class="danger" onclick="quitApp()"><svg class="i"><use href="#i-power"/></svg>Quit</button></div>
+  </div>
+ </div></section>
+</div>
+
 <div id="browser"><header><b id="btitle">Phone</b>
 <button class="tab" data-k="images" onclick="bTab('images')">Photos</button><button class="tab" data-k="videos" onclick="bTab('videos')">Videos</button><button class="tab" data-k="received" onclick="bTab('received')">Received files</button>
 <button onclick="closeBrowser()">Close</button></header><div id="grid"></div>
 <div style="text-align:center;padding:0 0 16px"><button id="bmore" onclick="bLoad()" style="display:none">Load more</button></div></div>
-<div id="modal"><div class="card"><h2>Confirm</h2><div id="mq"></div><ul id="mlist"></ul>
-<div class="row" style="justify-content:flex-end"><button onclick="closeModal()">Cancel</button><button class="primary" id="mok" onclick="confirmSend()">Yes, send</button></div></div></div>
-<div id="ask"><div class="card"><h2>Incoming files</h2><div id="aq"></div><ul id="alist"></ul>
-<label class="muted" style="display:block;margin:-4px 0 12px"><input type="checkbox" id="atrust" style="width:auto" checked> Always accept from <span id="aname">this device</span> (don't ask again)</label>
-<div class="row" style="justify-content:space-between"><span class="muted" id="aleft"></span><div class="row"><button onclick="answer(false)">Decline</button><button class="primary" id="aok" onclick="answer(true)">Accept</button></div></div></div></div>
-<div class="card" id="incard" style="display:none"><h2>Receiving now</h2><div id="incoming"></div></div>
-<div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">History</h2>
-<div class="row"><label class="muted"><input type="checkbox" id="recv" style="width:auto" checked> Accept files</label><button onclick="post('/api/open-folder')">Open folder</button><button id="hclear" onclick="clearHistory()">Clear</button></div></div>
-<div id="received" style="margin-top:10px"></div></div>
-<div class="card" id="wincard" style="display:none"><h2>Windows</h2>
-<label style="display:block;margin-bottom:6px"><input type="checkbox" id="w-autostart" style="width:auto" onchange="setWin('autostart',this.checked)"> Start LanShare when Windows starts <span class="muted">(quietly, next to the clock)</span></label>
-<label style="display:block"><input type="checkbox" id="w-sendto" style="width:auto" onchange="setWin('sendto',this.checked)"> Show LanShare in the right-click "Send to" menu <span class="muted">(on Windows 11: Show more options &gt; Send to)</span></label></div>
-<div class="card" id="trustcard" style="display:none"><h2>Trusted devices</h2><div class="muted" style="margin-bottom:6px">Files from these devices come in without asking.</div><div id="trusted"></div></div>
-</main><script>
-let sel=null,peers=[],myName='';const $=id=>document.getElementById(id);
+<div id="modal" class="overlay"><div class="dialog"><h3>Send files?</h3><div id="mq"></div><ul id="mlist"></ul>
+<div class="acts"><button onclick="closeModal()">Cancel</button><button class="primary" id="mok" onclick="confirmSend()">Yes, send</button></div></div></div>
+<div id="ask" class="overlay"><div class="dialog"><h3>Incoming files</h3><div id="aq"></div><ul id="alist"></ul>
+<label class="row" style="gap:9px;flex-wrap:nowrap"><input type="checkbox" id="atrust" checked><span>Always accept from <b id="aname">this device</b> <span class="muted">(don't ask again)</span></span></label>
+<div class="acts" style="justify-content:space-between;align-items:center"><span class="muted" id="aleft"></span><div class="row"><button onclick="answer(false)">Decline</button><button class="primary" id="aok" onclick="answer(true)">Accept</button></div></div></div></div>
+<div id="dlg" class="overlay"><div class="dialog"><h3 id="dlgt"></h3><div id="dlgx" class="muted" style="font-size:14px"></div>
+<div class="acts"><button id="dlgno">Cancel</button><button class="primary" id="dlgok">OK</button></div></div></div>
+<div id="toasts"></div>
+<script>
+let sel=null,peers=[],myName='',view='share',hist=[],hfilter='all',lastState=null;const $=id=>document.getElementById(id);
 const fmt=n=>{const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):Math.round(n))+' '+u[i]};
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const shown={};function setH(id,h){if(shown[id]!==h){shown[id]=h;$(id).innerHTML=h}}
 const when=t=>{const d=new Date(t*1000),n=new Date(),o={hour:'2-digit',minute:'2-digit'};return d.toDateString()===n.toDateString()?d.toLocaleTimeString([],o):d.toLocaleString([],{day:'numeric',month:'short',...(d.getFullYear()===n.getFullYear()?{}:{year:'numeric'}),...o})};
-async function setWin(k,on){const r=await post('/api/windows?'+k+'='+(on?1:0));if(!r.ok)alert((await r.json()).error);refresh()}
-async function setupAll(){const b=$('setupbtn');b.disabled=true;b.textContent='Turning on…';const r=await post('/api/windows?autostart=1&sendto=1');if(!r.ok)alert((await r.json()).error);b.disabled=false;b.textContent='Turn on both';refresh()}
-async function openItem(id,how){const r=await post('/api/history/open?id='+id+'&how='+how);if(!r.ok)alert((await r.json()).error)}
-async function clearHistory(){if(confirm('Clear the list of sent and received files? The files themselves are not deleted.')){await post('/api/history/clear');refresh()}}
-function histRow(r){const b=(how,t)=>`<button class="bbtn" onclick="openItem('${r.id}','${how}')">${t}</button>`;
- return `<div class="job row" style="flex-wrap:nowrap"><span style="flex:1;min-width:0;overflow-wrap:anywhere">${r.dir==='in'?'⬇':'⬆'} ${r.folder?'📁 ':''}<b>${esc(r.name)}</b> <span class="muted">${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} ${r.dir==='in'?'from':'to'} ${esc(r.other)} · ${when(r.time)}</span></span>${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div>`}
+// ---- small UI helpers: toasts instead of alert(), a styled dialog instead of confirm()
+function toast(msg,bad){const t=document.createElement('div');t.className='toast'+(bad?' bad':'');t.textContent=msg;$('toasts').appendChild(t);setTimeout(()=>t.remove(),bad?6500:3500)}
+function dialog(title,text,ok,danger){return new Promise(res=>{$('dlgt').textContent=title;$('dlgx').textContent=text;const b=$('dlgok');b.textContent=ok||'OK';b.className=danger?'primary danger':'primary';
+ if(danger){b.style.background='var(--bad)';b.style.borderColor='var(--bad)';b.style.color='#fff'}else{b.style.background=b.style.borderColor=b.style.color=''}
+ const done=v=>{$('dlg').classList.remove('on');res(v)};b.onclick=()=>done(true);$('dlgno').onclick=()=>done(false);$('dlg').onclick=e=>{if(e.target.id==='dlg')done(false)};$('dlg').classList.add('on');b.focus()})}
+// ---- navigation, search, theme
+const TITLES={share:'Share',history:'History',settings:'Settings'},HOLD={share:'Search devices',history:'Search files and devices'};
+function go(v){view=v;for(const a of document.querySelectorAll('nav a'))a.classList.toggle('on',a.dataset.v===v);
+ for(const s of document.querySelectorAll('.view'))s.classList.toggle('on',s.id==='v-'+v);$('vtitle').textContent=TITLES[v];
+ $('searchbox').style.visibility=v==='settings'?'hidden':'';$('q').placeholder=HOLD[v]||'';history.replaceState(null,'','#'+v);
+ if(v==='history'){localStorage.setItem('seen',String(Date.now()/1000));$('b-history').style.display='none'}render()}
+$('q').oninput=()=>render();
+document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='f')){e.preventDefault();if(view==='settings')go('share');$('q').focus();$('q').select()}
+ if(e.key==='Escape'&&document.activeElement===$('q')){$('q').value='';render();$('q').blur()}});
+function setTheme(t){localStorage.setItem('theme',t);applyTheme();themeUI()}
+function cycleTheme(){const cur=document.documentElement.dataset.theme;setTheme(cur==='dark'?'light':'dark')}
+function themeUI(){const t=localStorage.getItem('theme')||'system',dark=document.documentElement.dataset.theme==='dark';
+ for(const b of document.querySelectorAll('#themeseg button'))b.classList.toggle('on',b.dataset.t===t);
+ $('themebtn').innerHTML=`<svg class="i"><use href="#i-${dark?'sun':'moon'}"/></svg>`;$('themebtn').title=dark?'Switch to light mode':'Switch to dark mode'}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change',themeUI);
+const qWords=()=>$('q').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+const matches=(text,w)=>w.every(x=>text.toLowerCase().includes(x));
+function hl(s,w){let h=esc(s);for(const x of w){if(!x)continue;const re=new RegExp('('+esc(x).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+')','ig');h=h.replace(/(<[^>]*>)|([^<]+)/g,(m,tag,txt)=>tag||txt.replace(re,'<mark>$1</mark>'))}return h}
+// ---- file types for History filters and icons
+const EXT={photo:'jpg jpeg png gif webp heic heif bmp tif tiff svg raw',video:'mp4 mov mkv avi webm m4v 3gp wmv',audio:'mp3 wav m4a aac flac ogg opus wma',
+ doc:'pdf doc docx txt rtf odt xls xlsx csv ppt pptx md json html',zip:'zip rar 7z tar gz bz2 xz',app:'apk exe msi bat dmg'};
+function kindOf(r){if(r.folder)return 'folder';const e=(r.name.split('.').pop()||'').toLowerCase();for(const k in EXT)if(EXT[k].split(' ').includes(e))return k;return 'other'}
+function ftile(r){const k=kindOf(r),e=r.folder?'':(r.name.includes('.')?r.name.split('.').pop().slice(0,4).toUpperCase():'FILE');
+ return `<div class="ft ${k}">${r.folder?'<svg class="i" style="width:20px;height:20px"><use href="#i-folder"/></svg>':esc(e)}</div>`}
+const CHIPS=[['all','All'],['in','Received'],['out','Sent'],['folder','Folders'],['photo','Photos'],['video','Videos'],['doc','Documents']];
+function setFilter(f){hfilter=f;render()}
+function dayOf(t){const d=new Date(t*1000),n=new Date(),y=new Date(n-864e5);if(d.toDateString()===n.toDateString())return 'Today';if(d.toDateString()===y.toDateString())return 'Yesterday';
+ return d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',...(d.getFullYear()===n.getFullYear()?{}:{year:'numeric'})})}
+function histRow(r,w){const b=(how,t)=>`<button class="bbtn" onclick="openItem('${r.id}','${how}')">${t}</button>`;
+ const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
+ return `<div class="hrow">${ftile(r)}<div class="hmain"><b title="${esc(r.name)}">${hl(r.name,w)}</b><span>${dir} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} · ${when(r.time)}</span></div><div class="hact">${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div></div>`}
+function renderHistory(){const w=qWords();
+ setH('chips',CHIPS.map(([k,l])=>`<button class="chip bbtn ${hfilter===k?'on':''}" onclick="setFilter('${k}')">${l}</button>`).join(''));
+ const list=hist.filter(r=>(hfilter==='all'||(hfilter==='in'||hfilter==='out'?r.dir===hfilter:kindOf(r)===hfilter))&&matches(r.name+' '+r.other,w));
+ let out='',day=null;for(const r of list){const d=dayOf(r.time);if(d!==day){day=d;out+=`<div class="hday">${d}</div>`}out+=histRow(r,w)}
+ setH('received',out||(hist.length?`<div class="empty"><div class="ic"><svg class="i"><use href="#i-search"/></svg></div>Nothing matches${w.length?' “'+esc($('q').value.trim())+'”':''}.</div>`
+  :`<div class="empty"><div class="ic"><svg class="i"><use href="#i-hist"/></svg></div><b style="color:var(--ink)">No transfers yet</b><div class="muted">Files you send and receive will show up here.</div></div>`));
+ $('hclear').style.display=hist.length?'':'none'}
+function renderPeers(){const w=qWords(),list=peers.filter(p=>matches(p.name+' '+p.ip+' '+p.device,w));
+ $('nopeers').style.display=peers.length?'none':'';$('nomatch').style.display=peers.length&&!list.length?'':'none';
+ $('pcount').textContent=peers.length?peers.length+' online':'';
+ setH('peers',list.map(p=>`<div class="peer ${p.id===sel?'sel':''}" onclick="choose('${p.id}')"><div class="avatar">${devIcon(p.device)}</div><div class="pinfo"><b>${hl(p.name,w)}</b><span>${p.device==='phone'?'Phone':p.device==='laptop'?'Laptop':'Device'} · ${hl(p.ip,w)}</span></div>${p.device==='phone'?`<button class="bbtn" onclick="event.stopPropagation();openBrowser('${p.id}')">Browse</button>`:''}<span class="online" title="Online"></span></div>`).join(''))}
+function render(){renderPeers();renderHistory()}
+async function setWin(k,on){const r=await post('/api/windows?'+k+'='+(on?1:0));if(!r.ok)toast((await r.json()).error,true);else toast(on?'Turned on.':'Turned off.');refresh()}
+async function setupAll(){const b=$('setupbtn');b.disabled=true;b.textContent='Turning on…';const r=await post('/api/windows?autostart=1&sendto=1');if(!r.ok)toast((await r.json()).error,true);else toast('LanShare now starts with Windows and is in the Send to menu.');b.disabled=false;b.textContent='Turn on both';refresh()}
+async function openItem(id,how){const r=await post('/api/history/open?id='+id+'&how='+how);if(!r.ok)toast((await r.json()).error,true)}
+async function clearHistory(){if(await dialog('Clear history?','This removes the list of sent and received files. The files themselves are not deleted.','Clear history',true)){await post('/api/history/clear');refresh()}}
 async function takeStaged(){const r=await (await post('/api/staged/take')).json();
- stage(r.files.map(f=>({name:f.name,size:f.size,_rel:f.rel,_pid:f.pid})))}
+ stage(r.files.map(f=>({name:f.name,size:f.size,_rel:f.rel,_pid:f.pid})));if(r.files.length)go('share')}
 function post(u){return fetch(u,{method:'POST'})}
+function setRecv(on){post('/api/receiving?on='+(on?1:0)).then(refresh);toast(on?'This laptop accepts files again.':'This laptop no longer accepts files.')}
 let myVersion=null,updating=false;
-function showUpdate(u){const a=u&&u.available;$('updcard').style.display=a&&!updating?'':'none';
- if(a){$('updtitle').textContent='LanShare '+a.version+' is available (you have '+myVersion+')';$('updnotes').textContent=a.notes||''}}
+function showUpdate(u){const a=u&&u.available;$('updcard').style.display=a&&!updating?'':'none';$('b-settings').style.display=a?'':'none';
+ if(a){$('updtitle').textContent='LanShare '+a.version+' is available (you have '+myVersion+')';$('updnotes').textContent=a.notes||'';$('updstate').textContent='Version '+a.version+' is available.'}}
 async function checkUpdate(){const b=$('updbtn');b.disabled=true;b.textContent='Checking…';
  try{const r=await (await post('/api/update/check')).json();
   updResult(r)}
- catch(e){alert('Could not check for updates.')}finally{b.disabled=false;b.textContent='Check for updates'}}
-function updResult(r){if(r.needs_key)$('keybtn').style.display='';if(r.error)alert(r.error);else if(!r.available)alert('LanShare is up to date (version '+r.version+').');else showUpdate({available:r.available})}
-async function setKey(){const k=prompt('Paste the GitHub key for LanShare updates (it starts with github_pat_). It is saved on this laptop only.');if(k==null||!k.trim())return;
- try{const r=await (await fetch('/api/update/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:k.trim()})})).json();updResult(r)}catch(e){alert('Could not save the key.')}}
+ catch(e){toast('Could not check for updates.',true)}finally{b.disabled=false;b.textContent='Check for updates'}}
+function updResult(r){if(r.needs_key)$('keyrow').style.display='';if(r.error)toast(r.error,true);else if(!r.available){toast('LanShare is up to date.');$('updstate').textContent='You have the latest version.'}else{showUpdate({available:r.available});toast('LanShare '+r.available.version+' is available. See the top of the Share page.')}}
+async function setKey(){const k=$('keyinp').value.trim();if(!k)return;
+ try{const r=await (await fetch('/api/update/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:k})})).json();$('keyinp').value='';updResult(r)}catch(e){toast('Could not save the key.',true)}}
 async function installUpdate(){const b=$('updnow');b.disabled=true;b.textContent='Updating…';
  try{const res=await post('/api/update/install');const r=await res.json();if(!res.ok)throw new Error(r.error||'update failed');
-  updating=closing=true;clearInterval(ticker);$('updcard').style.display='';$('updtitle').textContent='Updated to '+r.version+'. Restarting LanShare…';$('updnotes').textContent='';b.style.display='none';
+  updating=closing=true;clearInterval(ticker);go('share');$('updcard').style.display='';$('updtitle').textContent='Updated to '+r.version+'. Restarting LanShare…';$('updnotes').textContent='';b.style.display='none';
   const t0=Date.now();(async function wait(){try{const s=await (await fetch('/api/state')).json();if(s.version===r.version)return location.reload()}catch(e){}
    if(Date.now()-t0>30000){$('updtitle').textContent='Updated. Open LanShare again from its icon if this page does not come back.';return}setTimeout(wait,800)})()}
- catch(e){alert(e.message);b.disabled=false;b.textContent='Update now'}}
-function addPeer(){post('/api/add-peer?ip='+encodeURIComponent($('ip').value));$('ip').value=''}
-$('recv').onchange=e=>post('/api/receiving?on='+(e.target.checked?1:0));
-async function refresh(){try{const s=await (await fetch('/api/state')).json();
- myName=s.me.name;myVersion=s.version;if(!updating)showUpdate(s.update);$('keybtn').style.display=s.update.needs_key?'':'none';$('me').textContent='This laptop: '+s.me.name+' · '+s.me.ip+(s.me.port!=41817?':'+s.me.port:'')+' · saving to '+s.me.dir+' · v'+s.version;
+ catch(e){toast(e.message,true);b.disabled=false;b.textContent='Update now'}}
+function addPeer(){const v=$('ip').value.trim();if(!v)return;post('/api/add-peer?ip='+encodeURIComponent(v));$('ip').value='';toast('Looking for '+v+'…')}
+$('recv').onchange=e=>setRecv(e.target.checked);
+async function refresh(){try{const s=await (await fetch('/api/state')).json();lastState=s;
+ myName=s.me.name;myVersion=s.version;if(!updating)showUpdate(s.update);$('keyrow').style.display=s.update.needs_key?'':'none';
+ const addr=s.me.ip+(s.me.port!=41817?':'+s.me.port:'');$('myname').textContent=s.me.name;$('myip').textContent=addr;$('myver').textContent='Version '+s.version;
+ $('setver').textContent=s.version;$('savedir').textContent=s.me.dir;$('netaddr').textContent=addr+' · other devices find this laptop automatically';
+ if(document.activeElement!==$('nameinp'))$('nameinp').value=s.me.name;
  peers=s.peers;if(sel&&!peers.find(p=>p.id===sel))sel=null;
- $('nopeers').style.display=peers.length?'none':'';
- setH('peers',peers.map(p=>`<div class="peer ${p.id===sel?'sel':''}" onclick="choose('${p.id}')">${devIcon(p.device)}<b>${esc(p.name)}<span class="muted" style="font-weight:400"> · ${p.device==='phone'?'Phone':p.device==='laptop'?'Laptop':'Device'}</span></b>${p.device==='phone'?`<button class="bbtn" onclick="event.stopPropagation();openBrowser('${p.id}')">Browse</button>`:''}<span class="dot" title="online"></span><span class="muted">${p.ip}</span></div>`).join(''));
  if(!sel&&peers.length===1)sel=peers[0].id;
- const t=peers.find(p=>p.id===sel);$('target').textContent=t?'Will send to '+t.name+' after you press Send':'Pick a device above first';updStage();
- $('recv').checked=s.me.receiving;showAsk((s.offers||[]).find(o=>!answered.has(o.id)));
- $('incard').style.display=s.incoming.length?'':'none';
- $('incoming').innerHTML=s.incoming.map(r=>{const t=Math.max(s.now-r.start,.001);return `<div class="job"><b>${esc(r.name)}</b> <span class="muted">from ${esc(r.from)} · ${fmt(r.got)} / ${fmt(r.total)} · ${fmt((r.got-r.base)/t)}/s</span><div class="bar"><i style="width:${r.total?r.got/r.total*100:0}%"></i></div></div>`}).join('');
- setH('received',s.history.map(histRow).join('')||'<div class="muted">Nothing yet.</div>');$('hclear').style.display=s.history.length?'':'none';
+ const t=peers.find(p=>p.id===sel);$('target').textContent=t?'Sending to '+t.name:peers.length?'Pick a device on the left first':'';updStage();
+ $('recv').checked=$('recv2').checked=s.me.receiving;showAsk((s.offers||[]).find(o=>!answered.has(o.id)));
+ $('incoming').innerHTML=s.incoming.map(r=>{const t=Math.max(s.now-r.start,.001);return `<div class="job"><div class="row" style="flex-wrap:nowrap"><svg class="i dirin" style="width:15px;height:15px"><use href="#i-in"/></svg><span style="flex:1;min-width:0;overflow-wrap:anywhere"><b>${esc(r.name)}</b> <span class="muted">from ${esc(r.from)} · ${fmt(r.got)} / ${fmt(r.total)} · ${fmt((r.got-r.base)/t)}/s</span></span></div><div class="bar"><i style="width:${r.total?r.got/r.total*100:0}%"></i></div></div>`}).join('');
+ $('xfercard').style.display=s.incoming.length||$('jobs').children.length?'':'none';
+ const active=s.incoming.length+queue.length+(busy?1:0);$('b-share').textContent=active;$('b-share').style.display=active?'':'none';
+ hist=s.history;const seen=+localStorage.getItem('seen')||0,fresh=hist.filter(r=>r.dir==='in'&&r.time>seen).length;
+ $('b-history').textContent=fresh;$('b-history').style.display=fresh&&view!=='history'?'':'none';if(view==='history')localStorage.setItem('seen',String(s.now));
+ render();
  outgoing=s.outgoing;if(current&&current.f._pid&&outgoing[current.tid]!=null)current.show(outgoing[current.tid]);
  if(s.to_stage)takeStaged();
  const w=s.windows;$('wincard').style.display=w?'':'none';$('setupcard').style.display=w&&!s.setup_done&&!(w.autostart&&w.sendto)?'':'none';
- if(w)for(const k in w)$('w-'+k).checked=w[k];
- const tr=s.trusted||[];$('trustcard').style.display=tr.length?'':'none';
- setH('trusted',tr.map(d=>`<div class="staged"><b>${esc(d.name)}</b><span class="muted">${esc(d.ip)}</span><button class="bbtn" data-k="${esc(d.key)}" onclick="untrust(this.dataset.k)">Remove</button></div>`).join(''));
-}catch(e){$('me').textContent='LanShare is not running.'}}
+ if(w)for(const k in w){const el=$('w-'+k);if(el)el.checked=w[k]}
+ const tr=s.trusted||[];$('notrust').style.display=tr.length?'none':'';
+ setH('trusted',tr.map(d=>`<div class="set"><div class="avatar" style="width:34px;height:34px">${devIcon('unknown')}</div><div class="lbl"><b>${esc(d.name)}</b><span>${esc(d.ip)}</span></div><button class="bbtn" data-k="${esc(d.key)}" onclick="untrust(this.dataset.k)">Remove</button></div>`).join(''));
+}catch(e){$('myname').textContent='LanShare is not running';$('myip').textContent=''}}
+async function saveName(){const n=$('nameinp').value.trim();if(!n||n===myName)return;
+ const r=await fetch('/api/rename?name='+encodeURIComponent(n),{method:'POST'});if(!r.ok){toast('Could not rename',true);return}$('nameinp').blur();toast('Other devices now see "'+n+'".');refresh()}
 function choose(id){sel=id;refresh()}
 let bPeer=null,bKind='images',bOff=0,bBusy=false;
-async function renameMe(){const n=prompt('Name other devices see for this laptop:',myName||'');if(n==null||!n.trim())return;
- const r=await fetch('/api/rename?name='+encodeURIComponent(n.trim()),{method:'POST'});if(!r.ok){alert('Could not rename');return}refresh()}
 function openBrowser(id){const p=peers.find(x=>x.id===id);if(!p)return;bPeer=id;$('btitle').textContent='Browsing '+p.name;$('browser').classList.add('on');bTab('images')}
 function closeBrowser(){$('browser').classList.remove('on');bPeer=null;$('grid').innerHTML=''}
 function bTab(k){bKind=k;bOff=0;$('grid').innerHTML='';document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.k===k));bLoad()}
@@ -1652,8 +1881,8 @@ const ICONS={laptop:'<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d=
  phone:'<rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18.5h2"/>',
  unknown:'<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/>'};
 function devIcon(d){return `<svg class="dev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[d]||ICONS.unknown}</svg>`}
-function quitApp(){if(!confirm('Quit LanShare? This laptop will stop receiving files until you open it again.'))return;
- closing=true;clearInterval(ticker);post('/api/quit').finally(()=>{document.body.innerHTML='<main><h1>LanShare is closed</h1><p class="muted">Open it again from the LanShare icon on the desktop. You can close this window.</p></main>';setTimeout(()=>window.close(),1200)})}
+async function quitApp(){if(!await dialog('Quit LanShare?','This laptop will stop receiving files until you open LanShare again.','Quit',true))return;
+ closing=true;clearInterval(ticker);post('/api/quit').finally(()=>{document.body.innerHTML='<div style="margin:auto;text-align:center;padding:40px"><img src="/favicon.ico" width="48" height="48" alt=""><h2 style="margin:14px 0 4px">LanShare is closed</h2><p class="muted">Open it again from the LanShare icon on the desktop. You can close this window.</p></div>';setTimeout(()=>window.close(),1200)})}
 const queue=[];let busy=false,current=null,outgoing={};
 const RETRY=[2,3,5,8,15,15,30,30,60,60];   // seconds between tries: about four minutes in all
 const newTid=()=>[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join('');
@@ -1661,22 +1890,23 @@ const sleep=s=>new Promise(r=>setTimeout(r,s*1000));
 window.addEventListener('beforeunload',e=>{if(busy&&!closing)e.preventDefault()});let closing=false;
 const relOf=f=>f._rel||f.webkitRelativePath||f.name;
 const topOf=f=>{const r=relOf(f),i=r.indexOf('/');return i>0?r.slice(0,i):null};
-async function untrust(key){if(!confirm('Ask again before accepting files from this device?'))return;await post('/api/untrust?key='+encodeURIComponent(key));refresh()}
+async function untrust(key){if(!await dialog('Remove this trusted device?','LanShare will ask again before accepting files from it.','Remove',true))return;await post('/api/untrust?key='+encodeURIComponent(key));refresh()}
 function jobCard(html,to){const el=document.createElement('div');el.className='job';
- el.innerHTML=`<div class="row" style="flex-wrap:nowrap"><span style="flex:1;min-width:0;overflow-wrap:anywhere">${html} <span class="muted">→ ${esc(to)} · <span class="st">waiting for ${esc(to)} to accept…</span></span></span><button class="bbtn again" style="display:none">Try again</button><button class="bbtn stop">Cancel</button></div><div class="bar"><i></i></div>`;
+ el.innerHTML=`<div class="row" style="flex-wrap:nowrap"><svg class="i dirout" style="width:15px;height:15px"><use href="#i-out"/></svg><span style="flex:1;min-width:0;overflow-wrap:anywhere">${html} <span class="muted">→ ${esc(to)} · <span class="st">waiting for ${esc(to)} to accept…</span></span></span><button class="bbtn again" style="display:none">Try again</button><button class="bbtn stop">Cancel</button></div><div class="bar"><i></i></div>`;
  const g={el,jobs:[],count:0,total:0,sent:0,done:0,failed:[],cancelled:false,
   st:(t,bad)=>{const x=el.querySelector('.st');x.textContent=t;x.className='st'+(bad?' err':'')},
   bar:p=>{el.querySelector('i').style.width=p*100+'%'},
   btn:(stop,again)=>{el.querySelector('.stop').style.display=stop?'':'none';el.querySelector('.again').style.display=again?'':'none'}};
  el.querySelector('.stop').onclick=()=>cancelCard(g);el.querySelector('.again').onclick=()=>retryCard(g);
- $('jobs').prepend(el);return g}
-async function enqueue(files){if(!sel){alert('Pick a device first');return}const t=peers.find(p=>p.id===sel),peer=sel,jobs=[],batch=newTid().slice(0,12),folders={},cards=[];
+ $('jobs').prepend(el);$('xfercard').style.display='';return g}
+async function enqueue(files){if(!sel){toast('Pick a device first',true);return}const t=peers.find(p=>p.id===sel),peer=sel,jobs=[],batch=newTid().slice(0,12),folders={},cards=[];
  for(const f of files){const top=topOf(f);let g=top&&folders[top];
   if(!g){g=jobCard(top?'📁 <b>'+esc(top)+'</b>':'<b>'+esc(f.name)+'</b>',t.name);g.folder=!!top;cards.push(g);if(top)folders[top]=g}
   const j={f,peer,g,batch,tid:newTid()};g.jobs.push(j);g.count++;g.total+=f.size;jobs.push(j)}
  let r={};try{const res=await fetch('/api/offer?peer='+peer,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files:files.map(f=>({name:relOf(f),size:f.size}))})});r=await res.json();if(!res.ok&&!r.error)r.error='not accepted'}catch(e){r={error:'could not reach '+t.name}}
  for(const g of cards)if(!g.cancelled){if(r.error){g.st(r.error,true);if(r.retry)g.failed=g.jobs;g.btn(false,!!r.retry)}else g.st('waiting')}
  if(r.error)return;queue.push(...jobs.filter(j=>!j.g.cancelled));pump()}
+function clearDone(){for(const el of [...$('jobs').children])if(el.classList.contains('done')||el.querySelector('.st.err')&&el.querySelector('.again').style.display==='none'&&el.querySelector('.stop').style.display==='none')el.remove();refresh()}
 function cancelCard(g){g.cancelled=true;g.btn(false,false);g.st('cancelled',true);
  for(let i=queue.length-1;i>=0;i--)if(queue[i].g===g)queue.splice(i,1);
  const j=current&&current.g===g?current:null;
@@ -1725,23 +1955,23 @@ function stageRows(list){const rows=[],seen={};list.forEach((f,i)=>{const top=to
  if(!top){rows.push({file:f,i});return}if(!seen[top]){seen[top]={top,count:0,size:0};rows.push(seen[top])}seen[top].count++;seen[top].size+=f.size});return rows}
 function clearStaged(){staged=[];renderStage()}
 function renderStage(){$('stagebox').style.display=staged.length?'':'none';const rows=stageRows(staged);
- $('stagehdr').textContent='Ready to send: '+staged.length+' file'+(staged.length===1?'':'s')+(rows.some(r=>r.top)?' in '+rows.length+' item'+(rows.length===1?'':'s'):'')+' · '+fmt(staged.reduce((a,f)=>a+f.size,0));
- $('stagelist').innerHTML=rows.map(r=>r.top?`<div class="staged">📁<b title="${esc(r.top)}">${esc(r.top)}</b><span class="muted">${r.count} file${r.count===1?'':'s'} · ${fmt(r.size)}</span><button class="x" title="Remove folder" data-t="${esc(r.top)}" onclick="unstageFolder(this.dataset.t)">✕</button></div>`
-  :`<div class="staged"><b title="${esc(r.file.name)}">${esc(r.file.name)}</b><span class="muted">${fmt(r.file.size)}</span><button class="x" title="Remove" onclick="unstage(${r.i})">✕</button></div>`).join('');updStage()}
-function updStage(){const t=peers.find(p=>p.id===sel);$('sendbtn').disabled=!staged.length||!t;$('sendbtn').textContent=t?'Send to '+t.name:'Pick a device first'}
+ $('stagehdr').textContent='Ready to send · '+staged.length+' file'+(staged.length===1?'':'s')+(rows.some(r=>r.top)?' in '+rows.length+' item'+(rows.length===1?'':'s'):'')+' · '+fmt(staged.reduce((a,f)=>a+f.size,0));
+ $('stagelist').innerHTML=rows.map(r=>r.top?`<div class="staged">${ftile({folder:true,name:r.top})}<b title="${esc(r.top)}">${esc(r.top)}</b><span class="muted">${r.count} file${r.count===1?'':'s'} · ${fmt(r.size)}</span><button class="x" title="Remove folder" data-t="${esc(r.top)}" onclick="unstageFolder(this.dataset.t)">✕</button></div>`
+  :`<div class="staged">${ftile({name:r.file.name})}<b title="${esc(r.file.name)}">${esc(r.file.name)}</b><span class="muted">${fmt(r.file.size)}</span><button class="x" title="Remove" onclick="unstage(${r.i})">✕</button></div>`).join('');updStage()}
+function updStage(){const t=peers.find(p=>p.id===sel);$('sendbtn').disabled=!staged.length||!t;$('sendbtn').innerHTML=t?'<svg class="i"><use href="#i-send"/></svg>Send to '+esc(t.name):'Pick a device first'}
 let pending=null;
 function askSend(){const t=peers.find(p=>p.id===sel);if(!t||!staged.length)return;pending={files:staged.slice(),peer:t.id};
  const n=staged.length,tot=fmt(staged.reduce((a,f)=>a+f.size,0));
- $('mq').innerHTML=`Do you want to send <b>${n} file${n===1?'':'s'}</b> (${tot}) to <b>${esc(t.name)}</b> <span class="muted">(${esc(t.ip)})</span>?`;
+ $('mq').innerHTML=`Send <b>${n} file${n===1?'':'s'}</b> (${tot}) to <b>${esc(t.name)}</b> <span class="muted">(${esc(t.ip)})</span>?`;
  const rows=stageRows(staged);$('mlist').innerHTML=rows.slice(0,8).map(r=>r.top?`<li>📁 <b>${esc(r.top)}</b> <span class="muted">${r.count} file${r.count===1?'':'s'} · ${fmt(r.size)}</span></li>`:`<li>${esc(r.file.name)}</li>`).join('')+(rows.length>8?`<li class="muted">and ${rows.length-8} more</li>`:'');
  $('modal').classList.add('on');$('mok').focus()}
 function closeModal(){$('modal').classList.remove('on');pending=null}
-function confirmSend(){if(!pending)return;if(!peers.find(p=>p.id===pending.peer)){alert('That device went offline.');return closeModal()}
+function confirmSend(){if(!pending)return;if(!peers.find(p=>p.id===pending.peer)){toast('That device went offline.',true);return closeModal()}
  sel=pending.peer;const files=pending.files;closeModal();staged=staged.filter(f=>!files.includes(f));renderStage();enqueue(files)}
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('modal').classList.contains('on'))closeModal()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('modal').classList.contains('on'))closeModal();if($('dlg').classList.contains('on'))$('dlgno').click()}});
 $('modal').onclick=e=>{if(e.target.id==='modal')closeModal()};
 document.addEventListener('paste',e=>{if(e.target.tagName==='INPUT')return;const fs=[...(e.clipboardData&&e.clipboardData.files||[])];
- if(fs.length){e.preventDefault();stage(fs.map((f,i)=>f.name&&f.name!=='image.png'?f:new File([f],'pasted-'+new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)+(fs.length>1?'-'+(i+1):'')+'.'+((f.type.split('/')[1]||'bin').replace('jpeg','jpg')),{type:f.type})))}});
+ if(fs.length){e.preventDefault();go('share');stage(fs.map((f,i)=>f.name&&f.name!=='image.png'?f:new File([f],'pasted-'+new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)+(fs.length>1?'-'+(i+1):'')+'.'+((f.type.split('/')[1]||'bin').replace('jpeg','jpg')),{type:f.type})))}});
 const d=$('drop');d.onclick=()=>$('pick').click();$('pick').onchange=e=>{stage(e.target.files);e.target.value=''};
 $('pickdir').onchange=e=>{stage(e.target.files);e.target.value=''};
 function readEntry(entry,out){return new Promise(res=>{
@@ -1753,8 +1983,13 @@ async function dropped(dt){const entries=[...(dt.items||[])].map(i=>i.webkitGetA
  const out=[];$('target').textContent='Reading folder…';for(const e of entries)await readEntry(e,out);stage(out);refresh()}
 d.ondragover=e=>{e.preventDefault();d.classList.add('over')};d.ondragleave=()=>d.classList.remove('over');
 d.ondrop=e=>{e.preventDefault();d.classList.remove('over');dropped(e.dataTransfer)};
+// dropping anywhere on the Share page works too
+document.addEventListener('dragover',e=>{if(view==='share')e.preventDefault()});
+document.addEventListener('drop',e=>{if(view==='share'&&!d.contains(e.target)){e.preventDefault();dropped(e.dataTransfer)}});
+themeUI();go(['history','settings'].includes(location.hash.slice(1))?location.hash.slice(1):'share');
 refresh();const ticker=setInterval(refresh,700);
-</script></body></html>"""
+</script></body></html>
+"""
 
 
 # --------------------------------------------------------------------------- main
