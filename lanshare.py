@@ -30,7 +30,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.5.0"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.5.1"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -1986,7 +1986,8 @@ d.ondrop=e=>{e.preventDefault();d.classList.remove('over');dropped(e.dataTransfe
 // dropping anywhere on the Share page works too
 document.addEventListener('dragover',e=>{if(view==='share')e.preventDefault()});
 document.addEventListener('drop',e=>{if(view==='share'&&!d.contains(e.target)){e.preventDefault();dropped(e.dataTransfer)}});
-themeUI();go(['history','settings'].includes(location.hash.slice(1))?location.hash.slice(1):'share');
+const fromHash=()=>{const h=location.hash.slice(1);if(TITLES[h]&&h!==view)go(h)};window.addEventListener('hashchange',fromHash);
+themeUI();go(TITLES[location.hash.slice(1)]?location.hash.slice(1):'share');
 refresh();const ticker=setInterval(refresh,700);
 </script></body></html>
 """

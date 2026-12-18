@@ -1,11 +1,11 @@
 {
-  "version": "1.5.0",
-  "notes": "New design: sidebar with Share, History and Settings, search (Ctrl+K), light and dark mode, history grouped by day with filters.",
+  "version": "1.5.1",
+  "notes": "Fix: typing #history or #settings in the address now switches pages.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "56305c6b6dd2d58bed88b9e46e33d324d2b7b6e018db93f33e39f4c9d5998d3f",
-      "size": 129159
+      "sha256": "4b6676fe71961ce3aa980da703bdc9c9b4403270b710378ccc29511e141d3313",
+      "size": 129263
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",
