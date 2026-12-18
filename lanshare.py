@@ -30,7 +30,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.4.0"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.5.0"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -1545,10 +1545,10 @@ nav a:hover{background:var(--line2)}nav a.on{background:var(--acc-soft);color:va
 header.top{height:62px;flex:none;display:flex;align-items:center;gap:12px;padding:0 26px;border-bottom:1px solid var(--line);background:var(--panel)}
 header.top h1{font-size:18px;font-weight:650;margin:0;flex:1;letter-spacing:-.01em}
 .search{position:relative;width:min(340px,38vw)}
-.search input{width:100%;font:inherit;padding:8px 52px 8px 36px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);outline:none}
-.search input:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 20%,transparent)}
+#q{width:100%;font:inherit;padding:8px 58px 8px 36px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);outline:none}
+#q:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 20%,transparent)}
 .search svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--mute);width:16px;height:16px}
-.search kbd{position:absolute;right:9px;top:50%;transform:translateY(-50%);font:11px/1 inherit;color:var(--mute);border:1px solid var(--line);border-radius:5px;padding:3px 5px;background:var(--panel)}
+.search kbd{position:absolute;right:9px;top:50%;transform:translateY(-50%);font-family:inherit;font-size:11px;line-height:1;color:var(--mute);border:1px solid var(--line);border-radius:5px;padding:3px 5px;background:var(--panel)}
 .icon-btn{width:38px;height:38px;display:grid;place-items:center;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink2);cursor:pointer;padding:0}
 .icon-btn:hover{background:var(--line2)}
 .view{flex:1;overflow:auto;padding:24px 26px 40px;display:none}.view.on{display:block}
@@ -1609,6 +1609,7 @@ details summary{cursor:pointer;color:var(--mute);font-size:13px;margin-top:6px}
 .hrow{display:flex;align-items:center;gap:14px;padding:9px 10px;border-radius:11px}
 .hrow:hover{background:var(--line2)}
 .ft{--c:#64748b;width:40px;height:40px;border-radius:10px;display:grid;place-items:center;flex:none;background:color-mix(in srgb,var(--c) 14%,transparent);color:var(--c);font-size:10.5px;font-weight:700;letter-spacing:.02em}
+html[data-theme=dark] .ft{background:color-mix(in srgb,var(--c) 24%,transparent);color:color-mix(in srgb,var(--c) 55%,#fff)}
 .ft.photo{--c:#0284c7}.ft.video{--c:#db2777}.ft.audio{--c:#7c3aed}.ft.doc{--c:#4f46e5}.ft.zip{--c:#d97706}.ft.app{--c:#059669}.ft.folder{--c:#ca8a04}
 .hmain{flex:1;min-width:0}.hmain b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hmain span{font-size:12.5px;color:var(--mute)}
@@ -1701,7 +1702,7 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
      <div id="stagelist" style="max-height:240px;overflow:auto"></div><div class="row" style="justify-content:flex-end;margin-top:12px"><button class="primary" id="sendbtn" onclick="askSend()">Send</button></div></div>
    </div>
   </div>
-  <div class="card" id="xfercard" style="display:none"><h2>Transfers</h2><div id="incoming"></div><div id="jobs"></div></div>
+  <div class="card" id="xfercard" style="display:none"><h2>Transfers<span class="sp"></span><button class="bbtn" id="clrdone" onclick="clearDone()" style="text-transform:none;letter-spacing:0">Clear finished</button></h2><div id="incoming"></div><div id="jobs"></div></div>
  </div></section>
 
  <section class="view" id="v-history"><div class="wrap"><div class="card">
@@ -1905,6 +1906,7 @@ async function enqueue(files){if(!sel){toast('Pick a device first',true);return}
  let r={};try{const res=await fetch('/api/offer?peer='+peer,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files:files.map(f=>({name:relOf(f),size:f.size}))})});r=await res.json();if(!res.ok&&!r.error)r.error='not accepted'}catch(e){r={error:'could not reach '+t.name}}
  for(const g of cards)if(!g.cancelled){if(r.error){g.st(r.error,true);if(r.retry)g.failed=g.jobs;g.btn(false,!!r.retry)}else g.st('waiting')}
  if(r.error)return;queue.push(...jobs.filter(j=>!j.g.cancelled));pump()}
+function clearDone(){for(const el of [...$('jobs').children])if(el.classList.contains('done')||el.querySelector('.st.err')&&el.querySelector('.again').style.display==='none'&&el.querySelector('.stop').style.display==='none')el.remove();refresh()}
 function cancelCard(g){g.cancelled=true;g.btn(false,false);g.st('cancelled',true);
  for(let i=queue.length-1;i>=0;i--)if(queue[i].g===g)queue.splice(i,1);
  const j=current&&current.g===g?current:null;

@@ -55,6 +55,9 @@ Open LanShare on both devices, on the same Wi-Fi. After that, both the laptop an
 - `tools/release.py`: writes `update.json` and `phone.json`, and builds the portable zip.
 - `icon/`: app icon sources (SVG, PNG, ICO).
 
+## The app
+Three pages in the sidebar: **Share** (devices, drop zone, transfers), **History** (grouped by day, with filters for received, sent, folders, photos, videos and documents) and **Settings** (name, accept files, save folder, theme, Windows options, trusted devices, updates, quit). Search with **Ctrl+K**. The theme follows Windows by default; the sun/moon button or Settings switches light and dark.
+
 ## Updates
 LanShare checks GitHub for a newer version a minute after it starts and every 6 hours, and the
 **Check for updates** button checks right away. When one is found, a banner offers **Update now**:
