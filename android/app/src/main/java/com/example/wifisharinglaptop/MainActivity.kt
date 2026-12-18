@@ -35,6 +35,7 @@ import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -82,6 +83,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         share = LanShare(applicationContext)
         share.start()
+        Updater.check(this, quiet = true)   // shows an "Update available" card if GitHub has a newer phone version
         // Android 13+: allow the "X wants to send you files" notification when LanShare is in the background.
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -227,9 +229,27 @@ fun LanShareScreen(share: LanShare, modifier: Modifier = Modifier, pickMedia: ()
             Text("LanShare", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Text(
                 "This phone: ${share.name} · ${share.myIp.ifEmpty { "no Wi-Fi" }}" +
-                    (if (share.port != HTTP_PORT) ":${share.port}" else ""),
+                    (if (share.port != HTTP_PORT) ":${share.port}" else "") + " · v${Updater.currentName(context)}",
                 style = MaterialTheme.typography.bodySmall,
             )
+            TextButton(onClick = { Updater.check(context) }, enabled = !Updater.busy, contentPadding = PaddingValues(0.dp)) {
+                Text("Check for updates")
+            }
+        }
+        val update = Updater.available
+        val updateStatus = Updater.status
+        if (update != null || updateStatus != null) item {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    if (update != null) {
+                        Text("LanShare ${update.versionName} is available", fontWeight = FontWeight.SemiBold)
+                        if (update.notes.isNotBlank()) Text(update.notes, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (updateStatus != null) Text(updateStatus, style = MaterialTheme.typography.bodySmall)
+                    if (update != null) Button(onClick = { Updater.install(context) }, enabled = !Updater.busy,
+                        modifier = Modifier.padding(top = 8.dp)) { Text("Update now") }
+                }
+            }
         }
         item {
             Card(Modifier.fillMaxWidth()) {
@@ -342,7 +362,7 @@ fun TransferRow(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, onOpen: (
         val dir = if (t.incoming) "from ${t.other}" else "to ${t.other}"
         val detail = when (t.status) {
             Transfer.Status.WAITING -> t.note ?: "waiting"
-            Transfer.Status.RUNNING -> "${humanSize(t.done.toDouble())} / ${humanSize(t.total.toDouble())} · ${humanSize(t.bytesPerSec)}/s"
+            Transfer.Status.RUNNING -> t.note ?: "${humanSize(t.done.toDouble())} / ${humanSize(t.total.toDouble())} · ${humanSize(t.bytesPerSec)}/s"
             Transfer.Status.DONE -> "done · ${humanSize(t.total.toDouble())} · ${whenText(t.startedAt)}"
             Transfer.Status.FAILED -> "failed: ${t.error ?: "unknown error"} · ${whenText(t.startedAt)}"
         }

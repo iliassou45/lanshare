@@ -96,14 +96,16 @@ data class Transfer(
 }
 
 class LanShare(private val context: Context) {
-    val id: String = UUID.randomUUID().toString().replace("-", "").take(12)
+    private val prefs = context.getSharedPreferences("lanshare", Context.MODE_PRIVATE)
+    /** Kept across restarts, so laptops that "always accept" this phone still recognise it. */
+    val id: String = prefs.getString("device_id", null)
+        ?: UUID.randomUUID().toString().replace("-", "").take(12).also { prefs.edit().putString("device_id", it).apply() }
     val name: String = deviceName()
     var port by mutableStateOf(HTTP_PORT)
         private set
     var myIp by mutableStateOf("")
         private set
     var receiving by mutableStateOf(true)
-    private val prefs = context.getSharedPreferences("lanshare", Context.MODE_PRIVATE)
     /** When on, LanShare laptops on this Wi-Fi may list and download this phone's photos, videos and received files. */
     var browsable by mutableStateOf(prefs.getBoolean("browsable", false))
         private set
@@ -307,25 +309,37 @@ class LanShare(private val context: Context) {
         if (!receiving) return respond(s, 403, JSONObject().put("error", "receiving is turned off"))
         val length = headers["content-length"]?.toLongOrNull()
             ?: return respond(s, 400, JSONObject().put("error", "missing length"))
-        val fileName = safeName(q["name"] ?: "file")
+        val parts = safeParts(q["name"] ?: "file")
+        val fileName = parts.last()
         val from = (q["from"] ?: s.inetAddress.hostAddress ?: "?").take(64)
         val ip = s.inetAddress.hostAddress ?: "?"
+        // Part of a folder ("Trip/day 1/a.jpg"): recreate it under Download/LanShare. The first file of a
+        // transfer picks the folder name ("Trip", or "Trip (1)" if a Trip folder is already there).
+        var relDir = "Download/LanShare"
+        var shown = fileName
+        if (parts.size > 1) {
+            val top = synchronized(batchDirs) {
+                batchDirs.getOrPut(Triple(ip, q["batch"] ?: "", parts[0])) { freeFolderName(parts[0]) }
+            }
+            relDir = (listOf("Download/LanShare", top) + parts.subList(1, parts.size - 1)).joinToString("/")
+            shown = (listOf(top) + parts.drop(1)).joinToString("/")
+        }
         if ((approved[ip] ?: 0L) < System.currentTimeMillis()) {   // older sender that didn't ask first
-            if (askUser(ip, from, listOf(fileName to length)) != true)
+            if (askUser(ip, from, listOf(shown to length)) != true)
                 return respond(s, 403, JSONObject().put("error", "$name did not accept the files"))
         }
         approved[ip] = System.currentTimeMillis() + APPROVE_MS
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.RELATIVE_PATH, "Download/LanShare")
+            put(MediaStore.Downloads.RELATIVE_PATH, relDir)
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: return respond(s, 400, JSONObject().put("error", "cannot create file"))
         val key = UUID.randomUUID().toString()
         val start = System.currentTimeMillis()
-        ui { transfers.add(0, Transfer(key, fileName, from, true, 0, length, start, Transfer.Status.RUNNING, uri = uri.toString())) }
+        ui { transfers.add(0, Transfer(key, shown, from, true, 0, length, start, Transfer.Status.RUNNING, uri = uri.toString())) }
         var got = 0L
         var lastUi = 0L
         try {
@@ -543,7 +557,7 @@ class LanShare(private val context: Context) {
         val body = JSONObject().put("files", JSONArray().apply {
             files.forEach { (n, sz) -> put(JSONObject().put("name", n).put("size", sz)) }
         }).toString().toByteArray()
-        val c = URL("http://${peer.ip}:${peer.port}/offer?from=" + URLEncoder.encode(name, "UTF-8")).openConnection() as HttpURLConnection
+        val c = URL("http://${peer.ip}:${peer.port}/offer?from=" + URLEncoder.encode(name, "UTF-8") + "&id=" + id).openConnection() as HttpURLConnection
         c.requestMethod = "POST"
         c.doOutput = true
         c.connectTimeout = 5000
@@ -597,36 +611,27 @@ class LanShare(private val context: Context) {
             }
             val start = System.currentTimeMillis()
             update(key) { it.copy(total = size, startedAt = start, status = Transfer.Status.RUNNING) }
-            val qs = "name=" + URLEncoder.encode(fname, "UTF-8") + "&from=" + URLEncoder.encode(name, "UTF-8")
-            val c = URL("http://${peer.ip}:${peer.port}/upload?$qs").openConnection() as HttpURLConnection
-            c.requestMethod = "PUT"
-            c.doOutput = true
-            c.connectTimeout = 5000
-            c.readTimeout = 120_000
-            c.setFixedLengthStreamingMode(size)
-            c.setRequestProperty("Content-Type", "application/octet-stream")
-            var sent = 0L
-            var lastUi = 0L
-            source().use { input ->
-                c.outputStream.use { out ->
-                    val buf = ByteArray(BUF)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        sent += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastUi > 200) { lastUi = now; val s = sent; update(key) { it.copy(done = s) } }
-                    }
+            // Resumable upload (laptops 1.4+): the same tid on every attempt; after a dropped connection we ask
+            // GET /partial how much arrived and continue from there. Older receivers just get the whole file again.
+            val tid = UUID.randomUUID().toString().replace("-", "")
+            var offset = 0L
+            var attempt = 0
+            while (true) {
+                val result = runCatching { uploadFrom(key, source, fname, size, offset, tid, peer) }
+                val (code, body) = result.getOrElse { -1 to (it.message ?: "connection lost") }
+                if (code == 200) { update(key) { it.copy(done = size, status = Transfer.Status.DONE, note = null) }; break }
+                val error = runCatching { JSONObject(body).optString("error") }.getOrNull()?.ifEmpty { null } ?: body
+                // Refused (declined, receiving off...): don't retry.
+                if (code == 403 || code == 400 && error != "incomplete" || ++attempt > 5) {
+                    update(key) { it.copy(status = Transfer.Status.FAILED, note = null,
+                        error = if (code > 0) error.ifEmpty { "refused ($code)" } else error) }
+                    break
                 }
-            }
-            val code = c.responseCode
-            val body = runCatching { (if (code == 200) c.inputStream else c.errorStream).bufferedReader().readText() }.getOrDefault("")
-            c.disconnect()
-            if (code == 200) update(key) { it.copy(done = size, status = Transfer.Status.DONE) }
-            else update(key) {
-                it.copy(status = Transfer.Status.FAILED,
-                    error = runCatching { JSONObject(body).optString("error") }.getOrNull() ?: "refused ($code)")
+                update(key) { it.copy(note = "connection lost, retrying ($attempt of 5)…") }
+                Thread.sleep(2000L * attempt)
+                val partial = partial(peer, tid)
+                if (partial == Long.MAX_VALUE) { update(key) { it.copy(done = size, status = Transfer.Status.DONE, note = null) }; break }
+                offset = partial.coerceIn(0, size)
             }
         } catch (e: Exception) {
             update(key) { it.copy(status = Transfer.Status.FAILED, error = e.message ?: "failed") }
@@ -634,6 +639,57 @@ class LanShare(private val context: Context) {
             temp?.delete()
         }
     }
+
+    /** One PUT of the file from [offset]. Returns (HTTP code, body); throws if the connection breaks. */
+    private fun uploadFrom(key: String, source: () -> InputStream, fname: String, size: Long, offset: Long,
+                           tid: String, peer: Peer): Pair<Int, String> {
+        val qs = listOf("name" to fname, "from" to name, "id" to id, "tid" to tid,
+            "total" to size.toString(), "offset" to offset.toString())
+            .joinToString("&") { (k, v) -> k + "=" + URLEncoder.encode(v, "UTF-8") }
+        val c = URL("http://${peer.ip}:${peer.port}/upload?$qs").openConnection() as HttpURLConnection
+        c.requestMethod = "PUT"
+        c.doOutput = true
+        c.connectTimeout = 5000
+        c.readTimeout = 120_000
+        c.setFixedLengthStreamingMode(size - offset)
+        c.setRequestProperty("Content-Type", "application/octet-stream")
+        var sent = offset
+        var lastUi = 0L
+        try {
+            source().use { input ->
+                var skip = offset
+                while (skip > 0) { val k = input.skip(skip); if (k <= 0) break; skip -= k }
+                c.outputStream.use { out ->
+                    val buf = ByteArray(BUF)
+                    while (sent < size) {
+                        val n = input.read(buf, 0, minOf(buf.size.toLong(), size - sent).toInt())
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        sent += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi > 200) { lastUi = now; val s = sent; update(key) { it.copy(done = s, note = null) } }
+                    }
+                }
+            }
+            val code = c.responseCode
+            val body = runCatching { (if (code == 200) c.inputStream else c.errorStream).bufferedReader().readText() }.getOrDefault("")
+            return code to body
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /** How much of transfer [tid] the receiver already has: bytes, Long.MAX_VALUE if it finished, 0 if unknown. */
+    private fun partial(peer: Peer, tid: String): Long = runCatching {
+        val c = URL("http://${peer.ip}:${peer.port}/partial?tid=$tid").openConnection() as HttpURLConnection
+        c.connectTimeout = 5000
+        c.readTimeout = 10_000
+        try {
+            if (c.responseCode != 200) return 0L                 // older LanShare: start again
+            val o = JSONObject(c.inputStream.bufferedReader().readText())
+            if (o.optBoolean("done")) Long.MAX_VALUE else o.optLong("got", 0L)
+        } finally { c.disconnect() }
+    }.getOrDefault(0L)
 
     private fun update(key: String, change: (Transfer) -> Transfer) = ui {
         val i = transfers.indexOfFirst { it.key == key }
@@ -704,11 +760,29 @@ class LanShare(private val context: Context) {
         return if (!n.isNullOrBlank()) n else "${Build.MANUFACTURER} ${Build.MODEL}"
     }
 
-    private fun safeName(raw: String): String {
-        val base = raw.replace('\\', '/').substringAfterLast('/').trim().trimStart('.')
-        val clean = base.filter { it.code >= 32 && it !in "<>:\"|?*" }
-        return clean.ifEmpty { "file" }
+    /** "Trip/day 1/a.jpg" -> [Trip, day 1, a.jpg]; drops "..", empty parts and characters Windows/Android dislike. */
+    private fun safeParts(raw: String): List<String> {
+        val parts = raw.replace('\\', '/').split('/')
+            .map { p -> p.filter { it.code >= 32 && it !in "<>:\"|?*" }.trim().trim('.').trim().take(120) }
+            .filter { it.isNotEmpty() }
+            .takeLast(12)
+        return parts.ifEmpty { listOf("file") }
     }
+
+    private val batchDirs = mutableMapOf<Triple<String, String, String>, String>()
+
+    /** "Trip", or "Trip (1)", "Trip (2)"… if Download/LanShare/Trip already has files. */
+    private fun freeFolderName(name: String): String {
+        var candidate = name
+        var n = 1
+        while (folderInUse("Download/LanShare/$candidate/")) candidate = "$name (${n++})"
+        return candidate
+    }
+
+    private fun folderInUse(relPath: String): Boolean = runCatching {
+        context.contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?", arrayOf("$relPath%"), null)?.use { it.count > 0 } ?: false
+    }.getOrDefault(false)
 }
 
 fun humanSize(n: Double): String {
