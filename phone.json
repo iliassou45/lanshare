@@ -1,8 +1,8 @@
 {
-  "versionCode": 10400,
-  "versionName": "1.4.0",
-  "notes": "The phone app can now update itself, keeps folders, and continues after the Wi-Fi drops.",
-  "url": "https://github.com/iliassou45/lanshare/releases/download/v1.4.0/LanShare.apk",
-  "sha256": "ed93871554c28fa8dd58dee846786df65dc6f343eea213c18562697fc5a3695f",
-  "size": 2263137
+  "versionCode": 10500,
+  "versionName": "1.5.0",
+  "notes": "New design: search, settings, dark and light mode",
+  "url": "https://github.com/iliassou45/lanshare/releases/download/v1.5.0/LanShare.apk",
+  "sha256": "8dd28ed4c883e5ab0ac32c6727ae9f422b499974f574a29b01df0741072a4692",
+  "size": 2368109
 }
