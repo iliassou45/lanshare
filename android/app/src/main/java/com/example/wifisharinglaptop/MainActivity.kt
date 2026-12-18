@@ -18,7 +18,7 @@ import android.widget.Toast
 import android.widget.VideoView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -32,53 +32,32 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Card
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.wifisharinglaptop.ui.theme.WifiSharingLaptopTheme
-import kotlinx.coroutines.delay
 
 private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 
 /** True when Android 17+ keeps LanShare away from the other devices on the Wi-Fi. */
-private fun localNetworkBlocked(context: Context) = android.os.Build.VERSION.SDK_INT >= 37 &&
+internal fun localNetworkBlocked(context: Context) = android.os.Build.VERSION.SDK_INT >= 37 &&
     context.checkSelfPermission(LOCAL_NETWORK) != android.content.pm.PackageManager.PERMISSION_GRANTED
 
 class MainActivity : ComponentActivity() {
@@ -139,23 +118,21 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            WifiSharingLaptopTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { inner ->
-                    LanShareScreen(
-                        share,
-                        Modifier.padding(inner),
-                        pickMedia = openGallery,
-                        pickFiles = { picker.launch(arrayOf("*/*")) },
-                        allowBrowse = { on ->
-                            if (!on) share.updateBrowsable(false)
-                            else mediaPermission.launch(
-                                if (android.os.Build.VERSION.SDK_INT >= 33)
-                                    arrayOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO")
-                                else arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-                            )
-                        },
-                    )
-                }
+            val dark = when (share.theme) { "light" -> false; "dark" -> true; else -> isSystemInDarkTheme() }
+            WifiSharingLaptopTheme(dark) {
+                LanShareApp(
+                    share,
+                    pickMedia = openGallery,
+                    pickFiles = { picker.launch(arrayOf("*/*")) },
+                    allowBrowse = { on ->
+                        if (!on) share.updateBrowsable(false)
+                        else mediaPermission.launch(
+                            if (android.os.Build.VERSION.SDK_INT >= 33)
+                                arrayOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO")
+                            else arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                        )
+                    },
+                )
             }
         }
     }
@@ -168,239 +145,6 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 }
-
-@Composable
-fun LanShareScreen(share: LanShare, modifier: Modifier = Modifier, pickMedia: () -> Unit, pickFiles: () -> Unit, allowBrowse: (Boolean) -> Unit) {
-    // tick so speeds and "last seen" refresh even when nothing else changes
-    var tick by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(Unit) { while (true) { delay(500); tick++ } }
-    var manualIp by remember { mutableStateOf("") }
-    var confirmClear by remember { mutableStateOf(false) }
-    var viewing by remember { mutableStateOf<Transfer?>(null) }
-    val context = LocalContext.current
-    viewing?.let { v -> MediaViewer(v, share.mimeOf(v), onClose = { viewing = null }) }
-    val open: (Transfer) -> Unit = { t ->
-        val mime = share.mimeOf(t)
-        if (mime.startsWith("image/") || mime.startsWith("video/")) viewing = t else openWithApp(context, t, mime)
-    }
-    if (confirmClear) {
-        AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text("Clear history?") },
-            text = { Text("This removes the list of sent and received files. The files themselves are not deleted.") },
-            confirmButton = { TextButton(onClick = { share.clearHistory(); confirmClear = false }) { Text("Clear") } },
-            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },
-        )
-    }
-    share.offers.firstOrNull()?.let { o ->
-        val n = o.files.size
-        AlertDialog(
-            onDismissRequest = {},   // must answer: Accept or Decline
-            title = { Text("Incoming files") },
-            text = {
-                Column {
-                    Text("${o.from} (${o.ip}) wants to send you $n file${if (n == 1) "" else "s"}" +
-                        (if (o.total > 0) " (${humanSize(o.total.toDouble())})." else "."))
-                    o.files.take(6).forEach { (fname, _) -> Text("• $fname", style = MaterialTheme.typography.bodySmall, maxLines = 1) }
-                    if (n > 6) Text("and ${n - 6} more", style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = { Button(onClick = { share.answerOffer(o.id, true) }) { Text("Accept") } },
-            dismissButton = { TextButton(onClick = { share.answerOffer(o.id, false) }) { Text("Decline") } },
-        )
-    }
-    share.pendingSend?.let { p ->
-        val n = p.names.size
-        AlertDialog(
-            onDismissRequest = { share.cancelSend() },
-            title = { Text("Send to ${p.peer.name}?") },
-            text = {
-                Column {
-                    Text("Send $n file${if (n == 1) "" else "s"}" +
-                        (if (p.total > 0) " (${humanSize(p.total.toDouble())})" else "") +
-                        " to ${p.peer.name} (${p.peer.ip})?")
-                    p.names.take(6).forEach { Text("• $it", style = MaterialTheme.typography.bodySmall, maxLines = 1) }
-                    if (n > 6) Text("and ${n - 6} more", style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = { Button(onClick = { share.confirmSend() }) { Text("Yes, send") } },
-            dismissButton = { TextButton(onClick = { share.cancelSend() }) { Text("Cancel") } },
-        )
-    }
-    val peers = share.peers.values.sortedBy { it.name }
-
-    LazyColumn(
-        modifier = modifier.fillMaxSize().padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Spacer(Modifier.height(8.dp))
-            Text("LanShare", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text(
-                "This phone: ${share.name} · ${share.myIp.ifEmpty { "no Wi-Fi" }}" +
-                    (if (share.port != HTTP_PORT) ":${share.port}" else "") + " · v${Updater.currentName(context)}",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            TextButton(onClick = { Updater.check(context) }, enabled = !Updater.busy, contentPadding = PaddingValues(0.dp)) {
-                Text("Check for updates")
-            }
-        }
-        val update = Updater.available
-        val updateStatus = Updater.status
-        if (update != null || updateStatus != null) item {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp)) {
-                    if (update != null) {
-                        Text("LanShare ${update.versionName} is available", fontWeight = FontWeight.SemiBold)
-                        if (update.notes.isNotBlank()) Text(update.notes, style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (updateStatus != null) Text(updateStatus, style = MaterialTheme.typography.bodySmall)
-                    if (update != null) Button(onClick = { Updater.install(context) }, enabled = !Updater.busy,
-                        modifier = Modifier.padding(top = 8.dp)) { Text("Update now") }
-                }
-            }
-        }
-        item {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp)) {
-                    Text("Devices on this Wi-Fi", fontWeight = FontWeight.SemiBold)
-                    if (remember(tick) { localNetworkBlocked(context) }) {
-                        Text(
-                            "Android is not letting LanShare reach other devices. Allow \"Nearby devices\" or \"Local network\" in its permissions.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                        OutlinedButton(onClick = {
-                            context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:" + context.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        }) { Text("Open app settings") }
-                    } else if (peers.isEmpty()) {
-                        Text(
-                            "Looking for devices… open LanShare on the laptop or other phone too.",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
-                    peers.forEach { p ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { share.selectedPeer = p.id }.padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(selected = share.selectedPeer == p.id, onClick = { share.selectedPeer = p.id })
-                            Icon(
-                                painterResource(
-                                    when (p.device) {
-                                        "laptop" -> R.drawable.ic_device_laptop
-                                        "phone" -> R.drawable.ic_device_phone
-                                        else -> R.drawable.ic_device_unknown
-                                    }
-                                ),
-                                contentDescription = p.device,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(26.dp),
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(p.name, fontWeight = FontWeight.Medium)
-                                Text(
-                                    when (p.device) { "laptop" -> "Laptop"; "phone" -> "Phone"; else -> "Device" },
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                            Text(p.ip, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                    Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = manualIp,
-                            onValueChange = { manualIp = it },
-                            label = { Text("Add by IP") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        OutlinedButton(onClick = { share.addManual(manualIp); manualIp = "" }) { Text("Add") }
-                    }
-                }
-            }
-        }
-        item {
-            val target = peers.firstOrNull { it.id == share.selectedPeer }
-            if (target == null) {
-                Text("Pick a device above to send to.", style = MaterialTheme.typography.bodySmall)
-            } else {
-                Text("Send to ${target.name}", fontWeight = FontWeight.SemiBold)
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = pickMedia, enabled = target != null, modifier = Modifier.weight(1f)) {
-                    Text("Photos & videos")
-                }
-                OutlinedButton(onClick = pickFiles, enabled = target != null, modifier = Modifier.weight(1f)) {
-                    Text("Files")
-                }
-            }
-        }
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Accept incoming files", Modifier.weight(1f))
-                Switch(checked = share.receiving, onCheckedChange = { share.receiving = it })
-            }
-            Text("Received files are saved in Downloads/LanShare.", style = MaterialTheme.typography.bodySmall)
-            Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Let laptops browse this phone", Modifier.weight(1f))
-                Switch(checked = share.browsable, onCheckedChange = allowBrowse)
-            }
-            Text(
-                if (share.browsable) "On: your LanShare laptops on this Wi-Fi can see and download your photos, videos and received files while this app is open."
-                else "Off: laptops can't look at this phone.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        if (share.transfers.isNotEmpty()) {
-            item {
-                HorizontalDivider()
-                Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("History", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { confirmClear = true }) { Text("Clear history") }
-                }
-            }
-        }
-        items(share.transfers, key = { it.key }) { t -> TransferRow(t, tick, onOpen = open) }
-        item { Spacer(Modifier.height(24.dp)) }
-    }
-}
-
-@Composable
-fun TransferRow(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, onOpen: (Transfer) -> Unit) {
-    val canOpen = t.status == Transfer.Status.DONE && t.uri != null
-    Column(Modifier.fillMaxWidth().clickable(enabled = canOpen) { onOpen(t) }.padding(vertical = 4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(t.name, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-            if (canOpen) Text("Open", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-        }
-        val dir = if (t.incoming) "from ${t.other}" else "to ${t.other}"
-        val detail = when (t.status) {
-            Transfer.Status.WAITING -> t.note ?: "waiting"
-            Transfer.Status.RUNNING -> t.note ?: "${humanSize(t.done.toDouble())} / ${humanSize(t.total.toDouble())} · ${humanSize(t.bytesPerSec)}/s"
-            Transfer.Status.DONE -> "done · ${humanSize(t.total.toDouble())} · ${whenText(t.startedAt)}"
-            Transfer.Status.FAILED -> "failed: ${t.error ?: "unknown error"} · ${whenText(t.startedAt)}"
-        }
-        Text(
-            "$dir · $detail",
-            style = MaterialTheme.typography.bodySmall,
-            color = if (t.status == Transfer.Status.FAILED) Color(0xFFDC2626) else Color.Unspecified,
-        )
-        LinearProgressIndicator(
-            progress = { if (t.status == Transfer.Status.DONE) 1f else t.fraction },
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-        )
-    }
-}
-
-private fun whenText(millis: Long): String =
-    java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
-        .format(java.util.Date(millis))
 
 /** Hand the file to another app: a chooser for most files, the package installer for .apk files. */
 fun openWithApp(context: Context, t: Transfer, mime: String) {
