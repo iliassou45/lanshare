@@ -75,6 +75,12 @@ import androidx.compose.ui.unit.dp
 import com.example.wifisharinglaptop.ui.theme.WifiSharingLaptopTheme
 import kotlinx.coroutines.delay
 
+private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+
+/** True when Android 17+ keeps LanShare away from the other devices on the Wi-Fi. */
+private fun localNetworkBlocked(context: Context) = android.os.Build.VERSION.SDK_INT >= 37 &&
+    context.checkSelfPermission(LOCAL_NETWORK) != android.content.pm.PackageManager.PERMISSION_GRANTED
+
 class MainActivity : ComponentActivity() {
     private lateinit var share: LanShare
 
@@ -84,10 +90,13 @@ class MainActivity : ComponentActivity() {
         share = LanShare(applicationContext)
         share.start()
         Updater.check(this, quiet = true)   // shows an "Update available" card if GitHub has a newer phone version
-        // Android 13+: allow the "X wants to send you files" notification when LanShare is in the background.
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7)
+        // Android 17+: reach devices on the Wi-Fi at all. Android 13+: the "X wants to send you files"
+        // notification when LanShare is in the background.
+        val wanted = buildList {
+            if (android.os.Build.VERSION.SDK_INT >= 37) add(LOCAL_NETWORK)
+            if (android.os.Build.VERSION.SDK_INT >= 33) add("android.permission.POST_NOTIFICATIONS")
+        }.filter { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 7)
         val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) share.send(uris)
         }
@@ -255,7 +264,18 @@ fun LanShareScreen(share: LanShare, modifier: Modifier = Modifier, pickMedia: ()
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
                     Text("Devices on this Wi-Fi", fontWeight = FontWeight.SemiBold)
-                    if (peers.isEmpty()) {
+                    if (remember(tick) { localNetworkBlocked(context) }) {
+                        Text(
+                            "Android is not letting LanShare reach other devices. Allow \"Nearby devices\" or \"Local network\" in its permissions.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                        OutlinedButton(onClick = {
+                            context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + context.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }) { Text("Open app settings") }
+                    } else if (peers.isEmpty()) {
                         Text(
                             "Looking for devices… open LanShare on the laptop or other phone too.",
                             style = MaterialTheme.typography.bodySmall,

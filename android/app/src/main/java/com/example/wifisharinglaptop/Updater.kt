@@ -94,7 +94,7 @@ object Updater {
             val apk = File(app.cacheDir, "lanshare-update.apk")
             try {
                 download(u, apk)
-                ui { status = "Installing…" }
+                ui { status = "Installing… LanShare closes when it is done. Then open it again from its icon." }
                 val installer = app.packageManager.packageInstaller
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 params.setAppPackageName(app.packageName)
@@ -164,16 +164,17 @@ object Updater {
             }
             PackageInstaller.STATUS_SUCCESS -> ui { status = "Updated."; available = null; busy = false }
             else -> {
+                if (s == PackageInstaller.STATUS_FAILURE_ABORTED) { ui { status = "Update cancelled."; busy = false }; return cleanUp(context) }
                 val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "error $s"
                 val hint = if (s == PackageInstaller.STATUS_FAILURE_CONFLICT || s == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE)
                     " The new version is signed differently from this one: uninstall LanShare and install it again once." else ""
                 ui { status = "Update failed: $msg.$hint"; busy = false }
             }
         }
-        if (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1) != PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            File(context.cacheDir, "lanshare-update.apk").delete()
-        }
+        if (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1) != PackageInstaller.STATUS_PENDING_USER_ACTION) cleanUp(context)
     }
+
+    private fun cleanUp(context: Context) { File(context.cacheDir, "lanshare-update.apk").delete() }
 }
 
 class InstallResultReceiver : BroadcastReceiver() {

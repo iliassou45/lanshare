@@ -52,8 +52,8 @@ android {
     buildTypes {
         release {
             optimization {
+                // Whole app: shrinking only some packages (packageScope) made the release crash on start.
                 enable = true
-                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
             }
             if (hasSigning) signingConfig = signingConfigs.getByName("release")
         }
