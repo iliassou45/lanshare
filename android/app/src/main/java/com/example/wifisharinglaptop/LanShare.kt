@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.compose.runtime.getValue
@@ -71,7 +72,9 @@ data class Offer(val id: String, val ip: String, val from: String, val files: Li
 }
 
 /** Files picked on this phone, waiting for "Send to X?" to be confirmed. */
-data class PendingSend(val uris: List<Uri>, val peer: Peer, val names: List<String>, val total: Long)
+data class PendingSend(val uris: List<Uri>, val peer: Peer, val names: List<String>, val total: Long,
+                       /** Set when a whole folder was picked: its name, and each file's path inside it ("Trip/day 1/a.jpg"). */
+                       val folder: String? = null, val sizes: List<Long>? = null)
 
 /** device is "laptop", "phone", or "unknown" (older LanShare versions don't say). */
 data class Peer(val id: String, val name: String, val ip: String, val port: Int, val lastSeen: Long, val device: String = "unknown")
@@ -628,14 +631,70 @@ class LanShare(private val context: Context) {
         pendingSend = PendingSend(uris, peer, info.map { it.first }, info.sumOf { maxOf(it.second, 0L) })
     }
 
+    /** A folder was picked (Android's folder chooser): list every file in it, then ask "Send N files to X?". */
+    fun sendFolder(tree: Uri) {
+        val peer = peers[selectedPeer ?: return] ?: return
+        runCatching { context.contentResolver.takePersistableUriPermission(tree, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        scanning = true
+        Thread {
+            val found = runCatching { listFolder(tree) }.getOrNull()
+            ui {
+                scanning = false
+                when {
+                    found == null -> folderError = "Couldn't read that folder."
+                    found.second.isEmpty() -> folderError = "\"${found.first}\" has no files to send."
+                    else -> pendingSend = PendingSend(found.second.map { it.first }, peer, found.second.map { it.second },
+                        found.second.sumOf { maxOf(it.third, 0L) }, folder = found.first, sizes = found.second.map { it.third })
+                }
+            }
+        }.start()
+    }
+
+    /** true while a picked folder is being listed (big folders take a moment). */
+    var scanning by mutableStateOf(false)
+        private set
+    /** Shown once when a picked folder can't be sent; cleared by the screen. */
+    var folderError by mutableStateOf<String?>(null)
+
+    /** Folder name and every file below it as (uri, "Folder/sub/name", size), sorted by path. */
+    private fun listFolder(tree: Uri): Pair<String, List<Triple<Uri, String, Long>>> {
+        val rootId = DocumentsContract.getTreeDocumentId(tree)
+        var top = "Folder"
+        context.contentResolver.query(DocumentsContract.buildDocumentUriUsingTree(tree, rootId),
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) top = c.getString(0)?.ifBlank { null } ?: top
+        }
+        top = top.replace('/', '_')
+        val out = mutableListOf<Triple<Uri, String, Long>>()
+        val cols = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE)
+        val todo = ArrayDeque(listOf(rootId to top))
+        var dirs = 0
+        while (todo.isNotEmpty() && dirs++ < 5000) {
+            val (docId, path) = todo.removeFirst()
+            context.contentResolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId), cols, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val n = (c.getString(1) ?: continue).replace('/', '_')
+                    if (n == "." || n == "..") continue
+                    if (c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) todo.add(id to "$path/$n")
+                    else out.add(Triple(DocumentsContract.buildDocumentUriUsingTree(tree, id), "$path/$n", if (c.isNull(3)) -1L else c.getLong(3)))
+                }
+            }
+        }
+        return top to out.sortedBy { it.second.lowercase() }
+    }
+
     fun cancelSend() { pendingSend = null }
 
     fun confirmSend() {
         val p = pendingSend ?: return
         pendingSend = null
         val peer = peers[p.peer.id] ?: p.peer
-        val jobs = p.uris.map { uri ->
-            val (fname, size) = describe(uri)
+        // Files of one folder share a batch id, so the receiver puts them all in one folder ("Trip" or "Trip (1)").
+        val batch = if (p.folder != null) UUID.randomUUID().toString().replace("-", "").take(12) else ""
+        val jobs = p.uris.mapIndexed { i, uri ->
+            val (fname, size) = if (p.folder != null) p.names[i] to (p.sizes?.getOrNull(i) ?: -1L) else describe(uri)
             val key = UUID.randomUUID().toString()
             transfers.add(0, Transfer(key, fname, peer.name, false, 0, size, System.currentTimeMillis(), Transfer.Status.WAITING,
                 uri = uri.toString(), note = "waiting for ${peer.name} to accept"))
@@ -645,7 +704,7 @@ class LanShare(private val context: Context) {
             val refused = offer(peer, jobs.map { it.third })
             for ((key, uri, fs) in jobs) {
                 if (refused != null) update(key) { it.copy(status = Transfer.Status.FAILED, error = refused, note = null) }
-                else { update(key) { it.copy(note = null) }; sendOne(key, uri, fs.first, fs.second, peer) }
+                else { update(key) { it.copy(note = null) }; sendOne(key, uri, fs.first, fs.second, peer, batch) }
             }
         }
     }
@@ -691,7 +750,7 @@ class LanShare(private val context: Context) {
         return n to size
     }
 
-    private fun sendOne(key: String, uri: Uri, fname: String, knownSize: Long, peer: Peer) {
+    private fun sendOne(key: String, uri: Uri, fname: String, knownSize: Long, peer: Peer, batch: String = "") {
         var temp: File? = null
         try {
             // Don't trust the size the gallery reports: after editing a photo (e.g. Samsung's editor)
@@ -728,7 +787,7 @@ class LanShare(private val context: Context) {
                     }
                 }
                 if (reachable) {
-                    val (code, body) = runCatching { uploadFrom(key, source, fname, size, offset, tid, peer) }
+                    val (code, body) = runCatching { uploadFrom(key, source, fname, size, offset, tid, peer, batch) }
                         .getOrElse { -1 to (it.message ?: "connection lost") }
                     if (code == 200) { update(key) { it.copy(done = size, status = Transfer.Status.DONE, note = null) }; return }
                     failure = runCatching { JSONObject(body).optString("error") }.getOrNull()?.ifEmpty { null } ?: body.ifEmpty { "refused ($code)" }
@@ -748,9 +807,9 @@ class LanShare(private val context: Context) {
 
     /** One PUT of the file from [offset]. Returns (HTTP code, body); throws if the connection breaks. */
     private fun uploadFrom(key: String, source: () -> InputStream, fname: String, size: Long, offset: Long,
-                           tid: String, peer: Peer): Pair<Int, String> {
-        val qs = listOf("name" to fname, "from" to name, "id" to id, "tid" to tid,
-            "total" to size.toString(), "offset" to offset.toString())
+                           tid: String, peer: Peer, batch: String = ""): Pair<Int, String> {
+        val qs = (listOf("name" to fname, "from" to name, "id" to id, "tid" to tid,
+            "total" to size.toString(), "offset" to offset.toString()) + (if (batch.isEmpty()) emptyList() else listOf("batch" to batch)))
             .joinToString("&") { (k, v) -> k + "=" + URLEncoder.encode(v, "UTF-8") }
         val c = URL("http://${peer.ip}:${peer.port}/upload?$qs").openConnection() as HttpURLConnection
         c.requestMethod = "PUT"
