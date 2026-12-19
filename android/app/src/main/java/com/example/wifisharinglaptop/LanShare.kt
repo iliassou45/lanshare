@@ -38,6 +38,7 @@ import java.net.Socket
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -67,9 +68,15 @@ private const val OFFER_CHANNEL = "offers"
 private val RETRY_SECS = intArrayOf(2, 3, 5, 8, 15, 15, 30, 30)
 
 /** Someone wants to send this phone files; shown as an Accept / Decline dialog. */
-data class Offer(val id: String, val ip: String, val from: String, val files: List<Pair<String, Long>>, val created: Long) {
+data class Offer(val id: String, val ip: String, val from: String, val files: List<Pair<String, Long>>, val created: Long,
+                 /** The sender's id and the hash of its secret key; null when it can't be trusted (older LanShare). */
+                 val senderId: String? = null, val keyHash: String? = null) {
     val total: Long get() = files.sumOf { maxOf(it.second, 0L) }
 }
+
+/** A device whose files are accepted without asking. Ids are announced to the whole Wi-Fi, so the sender also
+ *  proves itself with a secret it made up for this phone (X-LanShare-Key header); only its hash is kept here. */
+data class Trusted(val id: String, val name: String, val keyHash: String)
 
 /** Files picked on this phone, waiting for "Send to X?" to be confirmed. */
 data class PendingSend(val uris: List<Uri>, val peer: Peer, val names: List<String>, val total: Long,
@@ -102,7 +109,13 @@ data class Transfer(
     }
 }
 
-class LanShare(private val context: Context) {
+class LanShare private constructor(private val context: Context) {
+    companion object {
+        private var instance: LanShare? = null
+        /** The one running LanShare, shared by the screen and ReceiveService. Main thread only. */
+        fun get(context: Context): LanShare = instance ?: LanShare(context.applicationContext).also { instance = it }
+    }
+
     private val prefs = context.getSharedPreferences("lanshare", Context.MODE_PRIVATE)
     /** Kept across restarts, so laptops that "always accept" this phone still recognise it. */
     val id: String = prefs.getString("device_id", null)
@@ -130,6 +143,37 @@ class LanShare(private val context: Context) {
     var browsable by mutableStateOf(prefs.getBoolean("browsable", false))
         private set
     fun updateBrowsable(on: Boolean) { browsable = on; prefs.edit().putBoolean("browsable", on).apply() }
+    /** When on, ReceiveService keeps LanShare running while another app is open or the screen is off. */
+    var background by mutableStateOf(prefs.getBoolean("background", false))
+        private set
+    fun updateBackground(on: Boolean) { background = on; prefs.edit().putBoolean("background", on).apply(); stopIfUnused() }
+    private var screens = 0
+    fun attach() { screens++; start() }
+    fun detach() { screens--; stopIfUnused() }
+    private fun stopIfUnused() { if (screens <= 0 && !background) { stop(); if (instance === this) instance = null } }
+
+    // ------------------------------------------------------------------ trusted devices
+    val trusted = mutableStateMapOf<String, Trusted>().apply {
+        val o = runCatching { JSONObject(prefs.getString("trusted", null) ?: "{}") }.getOrDefault(JSONObject())
+        for (k in o.keys()) o.optJSONObject(k)?.let { put(k, Trusted(k, it.optString("name"), it.optString("key"))) }
+    }
+    private fun saveTrusted() {
+        val o = JSONObject()
+        trusted.values.forEach { o.put(it.id, JSONObject().put("name", it.name).put("key", it.keyHash)) }
+        prefs.edit().putString("trusted", o.toString()).apply()
+    }
+    fun untrust(id: String) { trusted.remove(id); approved.clear(); saveTrusted() }
+    private fun isTrusted(id: String?, keyHash: String?): Boolean {
+        val t = trusted[id ?: return false] ?: return false
+        return keyHash != null && MessageDigest.isEqual(t.keyHash.toByteArray(), keyHash.toByteArray())
+    }
+    private fun keyHash(headers: Map<String, String>): String? = headers["x-lanshare-key"]?.takeIf { it.length in 32..128 }
+        ?.let { k -> MessageDigest.getInstance("SHA-256").digest(k.toByteArray()).joinToString("") { "%02x".format(it) } }
+    /** The secret this phone shows to one device, made the first time we send to it. */
+    @Synchronized private fun sendKey(peerId: String): String = prefs.getString("send_key_$peerId", null)
+        ?: ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+            .also { prefs.edit().putString("send_key_$peerId", it).apply() }
+
     var selectedPeer by mutableStateOf<String?>(null)
     val peers = mutableStateMapOf<String, Peer>()
     val transfers = mutableStateListOf<Transfer>()
@@ -139,6 +183,7 @@ class LanShare(private val context: Context) {
         private set
     /** Set by MainActivity: when false, an incoming offer also posts a notification. */
     @Volatile var inForeground = false
+        set(on) { field = on; if (on) { arrived.clear(); notifications().cancel(2) } }
     private val answers = ConcurrentHashMap<String, Pair<CountDownLatch, BooleanArray>>()
     private val approved = ConcurrentHashMap<String, Long>()
 
@@ -414,7 +459,7 @@ class LanShare(private val context: Context) {
                 shown = (listOf(top) + parts.drop(1)).joinToString("/")
             }
             if ((approved[ip] ?: 0L) < System.currentTimeMillis()) {   // older sender that didn't ask first
-                if (askUser(ip, from, listOf(shown to total)) != true)
+                if (askUser(ip, from, listOf(shown to total), q["id"], keyHash(headers)) != true)
                     return refuse(s, input, length, 403, "$name did not accept the files")
             }
             approved[ip] = System.currentTimeMillis() + APPROVE_MS
@@ -463,7 +508,9 @@ class LanShare(private val context: Context) {
         resolver.update(file.uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
         if (tid != null) { doneTids.add(tid); partials.remove(tid) }
         file.socket = null
+        approved[ip] = System.currentTimeMillis() + APPROVE_MS     // the next file may follow a very long one
         update(file.key) { it.copy(done = total, status = Transfer.Status.DONE) }
+        if (!inForeground) notifyArrived(from, file.shown)
         respond(s, 200, JSONObject().put("ok", true).put("saved_as", file.shown.substringAfterLast('/')))
     }
 
@@ -481,7 +528,7 @@ class LanShare(private val context: Context) {
         }.getOrElse { return respond(s, 400, JSONObject().put("error", "bad offer")) }
         if (!receiving) return respond(s, 403, JSONObject().put("error", "receiving is turned off"))
         val from = (q["from"] ?: s.inetAddress.hostAddress ?: "?").take(64)
-        when (askUser(s.inetAddress.hostAddress ?: "?", from, files.ifEmpty { listOf("files" to -1L) })) {
+        when (askUser(s.inetAddress.hostAddress ?: "?", from, files.ifEmpty { listOf("files" to -1L) }, q["id"], keyHash(headers))) {
             true -> respond(s, 200, JSONObject().put("ok", true))
             false -> respond(s, 403, JSONObject().put("error", "$name declined"))
             null -> respond(s, 408, JSONObject().put("error", "no answer from $name"))
@@ -489,8 +536,10 @@ class LanShare(private val context: Context) {
     }
 
     /** Show Accept / Decline and wait for it. true = accepted, false = declined, null = no answer. */
-    private fun askUser(ip: String, from: String, files: List<Pair<String, Long>>): Boolean? {
-        val offer = Offer(UUID.randomUUID().toString().take(12), ip, from, files, System.currentTimeMillis())
+    private fun askUser(ip: String, from: String, files: List<Pair<String, Long>>, senderId: String?, keyHash: String?): Boolean? {
+        val sid = senderId?.takeIf { it.matches(Regex("[A-Za-z0-9-]{6,64}")) }
+        if (isTrusted(sid, keyHash)) { approved[ip] = System.currentTimeMillis() + APPROVE_MS; return true }
+        val offer = Offer(UUID.randomUUID().toString().take(12), ip, from, files, System.currentTimeMillis(), sid, keyHash)
         val latch = CountDownLatch(1)
         val result = BooleanArray(1)
         answers[offer.id] = latch to result
@@ -504,7 +553,13 @@ class LanShare(private val context: Context) {
         return if (answered) result[0] else null
     }
 
-    fun answerOffer(id: String, accept: Boolean) {
+    /** always = also accept this sender's files without asking from now on. */
+    fun answerOffer(id: String, accept: Boolean, always: Boolean = false) {
+        val o = offers.firstOrNull { it.id == id }
+        if (accept && always && o?.senderId != null && o.keyHash != null) {
+            trusted[o.senderId] = Trusted(o.senderId, o.from, o.keyHash)
+            saveTrusted()
+        }
         offers.removeAll { it.id == id }
         answers[id]?.let { (latch, result) -> result[0] = accept; latch.countDown() }
     }
@@ -516,12 +571,6 @@ class LanShare(private val context: Context) {
                 val ch = android.app.NotificationChannel(OFFER_CHANNEL, "Incoming files", android.app.NotificationManager.IMPORTANCE_HIGH)
                 (context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager).createNotificationChannel(ch)
             }
-            // Same as tapping the app icon: brings the running LanShare back, where the dialog is waiting.
-            val open = android.content.Intent(context, MainActivity::class.java)
-                .setAction(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER)
-                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-            val pi = android.app.PendingIntent.getActivity(context, 0, open,
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
             val n = o.files.size
             val note = androidx.core.app.NotificationCompat.Builder(context, OFFER_CHANNEL)
                 .setSmallIcon(R.drawable.ic_device_phone)
@@ -530,9 +579,25 @@ class LanShare(private val context: Context) {
                 .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
                 .setCategory(androidx.core.app.NotificationCompat.CATEGORY_MESSAGE)
                 .setAutoCancel(true)
-                .setContentIntent(pi)
+                .setContentIntent(openApp(context))   // the dialog is waiting there
                 .build()
             nm.notify(1, note)
+        }
+    }
+
+    private fun notifications() = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    private val arrived = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+    /** "3 files from OMEN new": files came in while LanShare was not on screen. */
+    private fun notifyArrived(from: String, name: String) {
+        runCatching {
+            arrived.add(name)
+            notifications().createNotificationChannel(android.app.NotificationChannel("arrived", "Received files", android.app.NotificationManager.IMPORTANCE_DEFAULT))
+            val n = arrived.size
+            notifications().notify(2, androidx.core.app.NotificationCompat.Builder(context, "arrived")
+                .setSmallIcon(R.drawable.ic_device_phone)
+                .setContentTitle(if (n == 1) "Received from $from" else "$n files received")
+                .setContentText(name).setOnlyAlertOnce(true).setAutoCancel(true).setContentIntent(openApp(context)).build())
         }
     }
 
@@ -727,6 +792,7 @@ class LanShare(private val context: Context) {
         c.readTimeout = (OFFER_WAIT_MS + 15_000).toInt()
         c.setFixedLengthStreamingMode(body.size)
         c.setRequestProperty("Content-Type", "application/json")
+        c.setRequestProperty("X-LanShare-Key", sendKey(peer.id))
         c.outputStream.use { it.write(body) }
         val code = c.responseCode
         val text = runCatching { (if (code == 200) c.inputStream else c.errorStream).bufferedReader().readText() }.getOrDefault("")
@@ -824,6 +890,7 @@ class LanShare(private val context: Context) {
         c.readTimeout = 120_000
         c.setFixedLengthStreamingMode(size - offset)
         c.setRequestProperty("Content-Type", "application/octet-stream")
+        c.setRequestProperty("X-LanShare-Key", sendKey(peer.id))
         var sent = offset
         var lastUi = 0L
         try {

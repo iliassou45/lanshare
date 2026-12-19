@@ -1,11 +1,11 @@
 {
-  "version": "1.5.1",
-  "notes": "Fix: typing #history or #settings in the address now switches pages.",
+  "version": "1.5.2",
+  "notes": "Trusted devices now prove who they are, so nobody on the Wi-Fi can pretend to be one.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "4b6676fe71961ce3aa980da703bdc9c9b4403270b710378ccc29511e141d3313",
-      "size": 129263
+      "sha256": "b17b0498298ef47e03bdccf5fb397a936418b1027cd2ee4bccbaa6872ad31750",
+      "size": 130840
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",

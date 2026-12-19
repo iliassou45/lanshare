@@ -97,14 +97,26 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
 @Composable
 private fun Questions(share: LanShare) {
     share.offers.firstOrNull()?.let { o ->
+        var always by remember(o.id) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = {},   // must answer: Accept or Decline
             title = { Text("Incoming files") },
             text = {
-                FileList("${o.from} (${o.ip}) wants to send you ${count(o.files.size)}" +
-                    (if (o.total > 0) " (${humanSize(o.total.toDouble())})." else "."), o.files.map { it.first })
+                Column {
+                    FileList("${o.from} (${o.ip}) wants to send you ${count(o.files.size)}" +
+                        (if (o.total > 0) " (${humanSize(o.total.toDouble())})." else "."), o.files.map { it.first })
+                    Spacer(Modifier.height(12.dp))
+                    if (o.senderId != null && o.keyHash != null) Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).toggleable(always, role = Role.Checkbox) { always = it }.padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(always, onCheckedChange = null)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Always accept from ${o.from}", color = MaterialTheme.colorScheme.onSurface)
+                    } else Text("To always accept from this device, update LanShare on it first.", style = MaterialTheme.typography.bodySmall)
+                }
             },
-            confirmButton = { Button(onClick = { share.answerOffer(o.id, true) }) { Text("Accept") } },
+            confirmButton = { Button(onClick = { share.answerOffer(o.id, true, always) }) { Text("Accept") } },
             dismissButton = { TextButton(onClick = { share.answerOffer(o.id, false) }) { Text("Decline") } },
         )
     }
@@ -380,6 +392,16 @@ private fun Thumbnail(t: Transfer) {
 private fun SettingsScreen(share: LanShare, modifier: Modifier, allowBrowse: (Boolean) -> Unit) {
     val context = LocalContext.current
     var renaming by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<Trusted?>(null) }
+    removing?.let { t ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text("Stop trusting ${t.name}?") },
+            text = { Text("LanShare will ask again before accepting files from it.") },
+            confirmButton = { TextButton(onClick = { share.untrust(t.id); removing = null }) { Text("Remove") } },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
+        )
+    }
     if (renaming) TextDialog("Name of this phone", "Leave empty to use the phone's own name", share.name, "Save", onClose = { renaming = false }) { share.rename(it) }
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { PageTitle("Settings") }
@@ -411,13 +433,33 @@ private fun SettingsScreen(share: LanShare, modifier: Modifier, allowBrowse: (Bo
         }
         item {
             Group("Receiving") {
-                Toggle("Accept files", "You are asked before anything is saved.", share.receiving) { share.updateReceiving(it) }
+                Toggle("Accept files", "You are asked first, unless the device is trusted.", share.receiving) { share.updateReceiving(it) }
+                Line()
+                Toggle("Receive in the background", "Also while another app is open or the screen is off. Uses more battery.", share.background) {
+                    share.updateBackground(it)
+                    ReceiveService.sync(context, it)
+                }
                 Line()
                 Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Labels("Saved in", "Downloads/LanShare", Modifier.weight(1f))
                     TextButton(onClick = {
                         runCatching { context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                     }) { Text("Open Downloads") }
+                }
+            }
+        }
+        item {
+            Group("Trusted devices") {
+                if (share.trusted.isEmpty()) Text(
+                    "None yet. When a device sends you files, tick \"Always accept\" to stop being asked.",
+                    Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium, color = muted(),
+                )
+                share.trusted.values.sortedBy { it.name.lowercase() }.forEachIndexed { i, t ->
+                    if (i > 0) Line()
+                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Labels(t.name, "Files are accepted without asking", Modifier.weight(1f))
+                        TextButton(onClick = { removing = t }) { Text("Remove") }
+                    }
                 }
             }
         }
