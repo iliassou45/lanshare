@@ -1,8 +1,8 @@
 {
-  "versionCode": 10600,
-  "versionName": "1.6.0",
-  "notes": "Send a whole folder from the phone. Fixed: a slow choice of photos or files is no longer lost.",
-  "url": "https://github.com/iliassou45/lanshare/releases/download/v1.6.0/LanShare.apk",
-  "sha256": "9842727d0f00dd01f7fbaa10f39cbd5bcd70980f1f029692a353e3241d28f0e9",
-  "size": 2368609
+  "versionCode": 10700,
+  "versionName": "1.7.0",
+  "notes": "Trust a device: its files arrive without asking. Optional: receive while another app is open.",
+  "url": "https://github.com/iliassou45/lanshare/releases/download/v1.7.0/LanShare.apk",
+  "sha256": "dd043cff59f040cd65009ea62d92580e10c71e1b9146b8b35d3532aa3052907c",
+  "size": 2385157
 }
