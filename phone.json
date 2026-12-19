@@ -1,8 +1,8 @@
 {
-  "versionCode": 10500,
-  "versionName": "1.5.0",
-  "notes": "New design: search, settings, dark and light mode",
-  "url": "https://github.com/iliassou45/lanshare/releases/download/v1.5.0/LanShare.apk",
-  "sha256": "8dd28ed4c883e5ab0ac32c6727ae9f422b499974f574a29b01df0741072a4692",
-  "size": 2368109
+  "versionCode": 10600,
+  "versionName": "1.6.0",
+  "notes": "Send a whole folder from the phone. Fixed: a slow choice of photos or files is no longer lost.",
+  "url": "https://github.com/iliassou45/lanshare/releases/download/v1.6.0/LanShare.apk",
+  "sha256": "9842727d0f00dd01f7fbaa10f39cbd5bcd70980f1f029692a353e3241d28f0e9",
+  "size": 2368609
 }
