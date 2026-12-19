@@ -622,9 +622,15 @@ class LanShare(private val context: Context) {
     }
 
     // ------------------------------------------------------------------ sending
+    /** The device that was selected when a chooser (photos, files, folder) was opened. It can drop off the list
+     *  while the user is choosing, and must not silently become nobody, or somebody else. */
+    private var choosingFor: Peer? = null
+    fun startChoosing() { choosingFor = selectedPeer?.let { peers[it] } }
+    private fun chosenPeer(): Peer? = choosingFor?.let { peers[it.id] ?: it } ?: selectedPeer?.let { peers[it] }
+
     /** Files were picked: ask "Send N files to X?" first (see confirmSend). */
     fun send(uris: List<Uri>) {
-        val peer = peers[selectedPeer ?: return] ?: return
+        val peer = chosenPeer() ?: return
         // Keep read access to documents picked with "Files" so they can be opened from history later.
         uris.forEach { runCatching { context.contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
         val info = uris.map { describe(it) }
@@ -633,7 +639,7 @@ class LanShare(private val context: Context) {
 
     /** A folder was picked (Android's folder chooser): list every file in it, then ask "Send N files to X?". */
     fun sendFolder(tree: Uri) {
-        val peer = peers[selectedPeer ?: return] ?: return
+        val peer = chosenPeer() ?: return
         runCatching { context.contentResolver.takePersistableUriPermission(tree, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         scanning = true
         Thread {

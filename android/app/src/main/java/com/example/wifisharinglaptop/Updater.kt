@@ -94,7 +94,7 @@ object Updater {
             val apk = File(app.cacheDir, "lanshare-update.apk")
             try {
                 download(u, apk)
-                ui { status = "Installing… LanShare closes when it is done. Then open it again from its icon." }
+                ui { status = "Installing… If Google Play Protect asks, tap Scan app, then Install. LanShare closes when it is done: open it again from its icon." }
                 val installer = app.packageManager.packageInstaller
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 params.setAppPackageName(app.packageName)
@@ -110,6 +110,8 @@ object Updater {
                     val pi = PendingIntent.getBroadcast(app, sessionId, intent, flags)
                     session.commit(pi.intentSender)
                 }
+                // Google Play Protect may still ask here. If that question is closed, no result ever comes: keep the button usable.
+                ui { busy = false }
                 // The result arrives in InstallResultReceiver; if the update succeeds, this app restarts.
             } catch (e: Exception) {
                 apk.delete()

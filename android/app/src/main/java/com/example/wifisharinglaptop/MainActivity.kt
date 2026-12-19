@@ -126,9 +126,9 @@ class MainActivity : ComponentActivity() {
             WifiSharingLaptopTheme(dark) {
                 LanShareApp(
                     share,
-                    pickMedia = openGallery,
-                    pickFiles = { picker.launch(arrayOf("*/*")) },
-                    pickFolder = { folderPicker.launch(null) },
+                    pickMedia = { share.startChoosing(); openGallery() },
+                    pickFiles = { share.startChoosing(); picker.launch(arrayOf("*/*")) },
+                    pickFolder = { share.startChoosing(); folderPicker.launch(null) },
                     allowBrowse = { on ->
                         if (!on) share.updateBrowsable(false)
                         else mediaPermission.launch(
