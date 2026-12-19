@@ -12,6 +12,7 @@ Received files land in ~/Downloads/LanShare (change with --dir).
 """
 import argparse
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -30,7 +31,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.5.1"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.5.2"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -144,7 +145,10 @@ BATCH_DIRS = {}          # (ip, batch, top folder) -> folder created for that tr
 
 # ---- trusted devices: once you tick "Always accept", that device's files come in without asking.
 # A laptop is known by its id (kept in settings.json); senders that send no id (phones, older
-# laptops) are known by name + IP. Fine for a home network: it is not cryptographic pairing.
+# laptops) are known by name + IP. Ids are announced to the whole Wi-Fi, so a sender also proves itself
+# with a secret it made up for this receiver (X-LanShare-Key header; we keep only its hash). A device
+# trusted before 1.5.2 has no hash yet: it gets one the first time it sends a key.
+# Traffic is not encrypted, so this stops impostors, not somebody who can read the Wi-Fi.
 def trust_key(ip, sender, sid):
     return "id:" + sid if sid else f"name:{sender}@{ip}"
 
@@ -161,6 +165,35 @@ def set_trusted(key, info):
     else:
         t[key] = info
     save_settings(trusted=t)
+
+
+def is_trusted(key, secret):
+    t = trusted_devices().get(key)
+    if not isinstance(t, dict):
+        return False
+    if not t.get("secret"):
+        if secret:
+            set_trusted(key, {**t, "secret": secret_hash(secret)})
+        return True
+    return bool(secret) and hmac.compare_digest(t["secret"], secret_hash(secret))
+
+
+def secret_hash(secret):
+    return hashlib.sha256(secret.encode("utf-8", "replace")).hexdigest() if secret else ""
+
+
+SEND_KEY_LOCK = threading.Lock()
+
+
+def send_key(peer_id):
+    """The secret this laptop shows to that one device, made the first time we send to it."""
+    with SEND_KEY_LOCK:
+        keys = load_settings().get("send_keys")
+        keys = keys if isinstance(keys, dict) else {}
+        if peer_id not in keys:
+            keys[peer_id] = uuid.uuid4().hex + uuid.uuid4().hex
+            save_settings(send_keys=keys)
+        return keys[peer_id]
 
 
 LAST_UI = [0.0]          # last time the browser page polled /api/state
@@ -317,9 +350,9 @@ def shutdown_now():
     os._exit(0)
 
 
-def ask_user(ip, sender, files, key=None):
+def ask_user(ip, sender, files, key=None, secret=""):
     """Show an Accept/Decline prompt and wait. True = accepted, False = declined, None = no answer."""
-    if key and key in trusted_devices():       # trusted: no prompt
+    if key and is_trusted(key, secret):        # trusted: no prompt
         with LOCK:
             APPROVED[ip] = time.time() + APPROVE_SECS
         print(f"  ok {sender} ({ip}) is trusted: accepting {len(files)} file(s)")
@@ -329,7 +362,7 @@ def ask_user(ip, sender, files, key=None):
         if offer is None:
             offer = {"id": uuid.uuid4().hex[:12], "ip": ip, "from": sender, "files": list(files),
                      "created": time.time(), "event": threading.Event(), "decision": None, "waiting": 0,
-                     "key": key}
+                     "key": key, "secret": secret_hash(secret)}
             OFFERS[offer["id"]] = offer
             no_page = time.time() - LAST_UI[0] > 3
         else:                                  # same sender asked again while the prompt is up
@@ -913,7 +946,8 @@ class Handler(BaseHTTPRequestHandler):
                     offer["decision"] = q.get("ok") == "1"
                     offer["event"].set()
             if offer and offer["decision"] and q.get("trust") == "1" and offer.get("key"):
-                set_trusted(offer["key"], {"name": offer["from"], "ip": offer["ip"], "since": time.time()})
+                set_trusted(offer["key"], {"name": offer["from"], "ip": offer["ip"], "since": time.time(),
+                                           "secret": offer.get("secret", "")})
             return self.send_json({"ok": bool(offer)})
         if u.path == "/api/add-peer":
             host = q.get("ip", "").strip()
@@ -1016,7 +1050,8 @@ class Handler(BaseHTTPRequestHandler):
         if not rec:
             key = trust_key(ip, sender, q.get("id", "")[:64])
             if APPROVED.get(ip, 0) < time.time():     # not accepted yet (older sender, or trusted): ask now
-                if not ask_user(ip, sender, [{"name": "/".join(parts), "size": total}], key):
+                if not ask_user(ip, sender, [{"name": "/".join(parts), "size": total}], key,
+                                self.headers.get("X-LanShare-Key", "")[:128]):
                     return self.refuse(length, {"error": f"{STATE['name']} did not accept the files"}, 403)
             APPROVED[ip] = time.time() + APPROVE_SECS
             if not self.has_space(total):
@@ -1146,7 +1181,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": f"not enough free space on {STATE['name']}"}, 507)
         sender = q.get("from", self.client_address[0])[:64]
         key = trust_key(self.client_address[0], sender, q.get("id", "")[:64])
-        decision = ask_user(self.client_address[0], sender, files or [{"name": "files", "size": -1}], key)
+        decision = ask_user(self.client_address[0], sender, files or [{"name": "files", "size": -1}], key,
+                            self.headers.get("X-LanShare-Key", "")[:128])
         if decision:
             return self.send_json({"ok": True})
         if decision is None:
@@ -1163,7 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=OFFER_WAIT + 15)
             conn.request("POST", "/offer?" + urllib.parse.urlencode({"from": STATE["name"], "id": STATE["id"]}), body,
-                         {"Content-Type": "application/json"})
+                         {"Content-Type": "application/json", "X-LanShare-Key": send_key(peer["id"])})
             resp = conn.getresponse()
             result = json.loads(resp.read() or b"{}")
             conn.close()
@@ -1237,6 +1273,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.putrequest("PUT", "/upload?" + urllib.parse.urlencode(args))
             conn.putheader("Content-Length", str(length))
             conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("X-LanShare-Key", send_key(peer["id"]))
             conn.endheaders()
             while sent < length and tid not in CANCELLED:
                 buf = read(min(CHUNK, length - sent))

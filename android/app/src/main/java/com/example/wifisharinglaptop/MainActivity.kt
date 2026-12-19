@@ -66,8 +66,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        share = LanShare(applicationContext)
-        share.start()
+        share = LanShare.get(this)
+        share.attach()
         Updater.check(this, quiet = true)   // shows an "Update available" card if GitHub has a newer phone version
         // Android 17+: reach devices on the Wi-Fi at all. Android 13+: the "X wants to send you files"
         // notification when LanShare is in the background.
@@ -142,11 +142,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStart() { super.onStart(); share.inForeground = true }
+    override fun onStart() { super.onStart(); share.inForeground = true; if (share.background) ReceiveService.sync(this, true) }
     override fun onStop() { share.inForeground = false; super.onStop() }
 
     override fun onDestroy() {
-        share.stop()
+        share.detach()
         super.onDestroy()
     }
 }
