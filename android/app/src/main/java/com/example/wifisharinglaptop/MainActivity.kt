@@ -79,6 +79,10 @@ class MainActivity : ComponentActivity() {
         val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) share.send(uris)
         }
+        // Android's folder chooser: the whole folder (with subfolders) is sent and arrives as the same folder.
+        val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+            if (tree != null) share.sendFolder(tree)
+        }
         // Android's photo picker (thumbnails, no permission). Not present on every phone.
         val photoPicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
             if (uris.isNotEmpty()) share.send(uris)
@@ -122,8 +126,9 @@ class MainActivity : ComponentActivity() {
             WifiSharingLaptopTheme(dark) {
                 LanShareApp(
                     share,
-                    pickMedia = openGallery,
-                    pickFiles = { picker.launch(arrayOf("*/*")) },
+                    pickMedia = { share.startChoosing(); openGallery() },
+                    pickFiles = { share.startChoosing(); picker.launch(arrayOf("*/*")) },
+                    pickFolder = { share.startChoosing(); folderPicker.launch(null) },
                     allowBrowse = { on ->
                         if (!on) share.updateBrowsable(false)
                         else mediaPermission.launch(

@@ -55,7 +55,7 @@ private val Transfer.active get() = status == Transfer.Status.WAITING || status 
 private val cardShape = RoundedCornerShape(16.dp)
 
 @Composable
-fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, allowBrowse: (Boolean) -> Unit) {
+fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, pickFolder: () -> Unit, allowBrowse: (Boolean) -> Unit) {
     val context = LocalContext.current
     var tab by rememberSaveable { mutableStateOf(Tab.SEND) }
     var viewing by remember { mutableStateOf<Transfer?>(null) }
@@ -82,7 +82,7 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, a
         ) {
             val page = Modifier.widthIn(max = 640.dp).fillMaxSize()
             when (tab) {
-                Tab.SEND -> SendScreen(share, page, pickMedia, pickFiles, open,
+                Tab.SEND -> SendScreen(share, page, pickMedia, pickFiles, pickFolder, open,
                     showHistory = { tab = Tab.HISTORY }, showSettings = { tab = Tab.SETTINGS })
                 Tab.HISTORY -> HistoryScreen(share, page, open)
                 Tab.SETTINGS -> SettingsScreen(share, page, allowBrowse)
@@ -108,12 +108,23 @@ private fun Questions(share: LanShare) {
             dismissButton = { TextButton(onClick = { share.answerOffer(o.id, false) }) { Text("Decline") } },
         )
     }
+    share.folderError?.let { e ->
+        AlertDialog(
+            onDismissRequest = { share.folderError = null },
+            title = { Text("Can't send this folder") },
+            text = { Text(e) },
+            confirmButton = { TextButton(onClick = { share.folderError = null }) { Text("OK") } },
+        )
+    }
     share.pendingSend?.let { p ->
         AlertDialog(
             onDismissRequest = { share.cancelSend() },
             title = { Text("Send to ${p.peer.name}?") },
             text = {
-                FileList(count(p.names.size) + (if (p.total > 0) " (${humanSize(p.total.toDouble())})" else "") + " to ${p.peer.ip}", p.names)
+                val size = if (p.total > 0) " (${humanSize(p.total.toDouble())})" else ""
+                if (p.folder != null) FileList("Folder \"${p.folder}\": ${count(p.names.size)}$size to ${p.peer.ip}. It arrives as the same folder.",
+                    p.names.map { it.substringAfter('/') })
+                else FileList(count(p.names.size) + size + " to ${p.peer.ip}", p.names)
             },
             confirmButton = { Button(onClick = { share.confirmSend() }) { Text("Yes, send") } },
             dismissButton = { TextButton(onClick = { share.cancelSend() }) { Text("Cancel") } },
@@ -137,7 +148,7 @@ private fun FileList(intro: String, names: List<String>) = Column(verticalArrang
 // ---------------------------------------------------------------------- Send
 @Composable
 private fun SendScreen(
-    share: LanShare, modifier: Modifier, pickMedia: () -> Unit, pickFiles: () -> Unit,
+    share: LanShare, modifier: Modifier, pickMedia: () -> Unit, pickFiles: () -> Unit, pickFolder: () -> Unit,
     open: (Transfer) -> Unit, showHistory: () -> Unit, showSettings: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -190,6 +201,8 @@ private fun SendScreen(
                     SendButton("Photos & videos", R.drawable.ic_image, target != null, Modifier.weight(1f), pickMedia)
                     SendButton("Files", R.drawable.ic_file, target != null, Modifier.weight(1f), pickFiles)
                 }
+                SendButton(if (share.scanning) "Reading folder…" else "Folder", R.drawable.ic_folder,
+                    target != null && !share.scanning, Modifier.fillMaxWidth(), pickFolder)
             }
         }
         val active = share.transfers.filter { it.active }
