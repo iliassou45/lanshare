@@ -31,7 +31,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.6.0"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.6.1"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -1643,9 +1643,26 @@ def check_update():
 
 def install_update():
     """Download every file in update.json, verify it, replace the local copies, restart."""
-    info = UPDATE.get("available")
-    if not info:
-        raise RuntimeError("No update to install. Check for updates first.")
+    # Read update.json again first: the one from the last check can be hours old, and if a newer
+    # version came out since then, its checksums no longer match the files on GitHub.
+    for attempt in range(2):
+        check_update()
+        info = UPDATE.get("available")
+        if not info:
+            raise RuntimeError(UPDATE.get("error") or "LanShare is already up to date.")
+        try:
+            return _install(info)
+        except ChecksumMismatch:
+            if attempt:
+                raise RuntimeError("The update did not download correctly (checksum mismatch). Try again in a few minutes.")
+            time.sleep(3)                               # GitHub was changing under us: read it all again
+
+
+class ChecksumMismatch(Exception):
+    pass
+
+
+def _install(info):
     staged = []
     try:
         for name, meta in info.get("files", {}).items():
@@ -1653,7 +1670,7 @@ def install_update():
                 raise RuntimeError(f"bad file name in update.json: {name}")
             data = github_get(meta["path"], timeout=60)
             if hashlib.sha256(data).hexdigest() != meta["sha256"].lower():
-                raise RuntimeError(f"{name} did not download correctly (checksum mismatch). Try again.")
+                raise ChecksumMismatch(name)
             tmp = os.path.join(APP_DIR, name + ".new")
             with open(tmp, "wb") as f:
                 f.write(data)
@@ -1808,9 +1825,10 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,va
 .bub.in{align-self:flex-start;background:var(--panel);border:1px solid var(--line);border-bottom-left-radius:5px}
 .bub.out{align-self:flex-end;background:var(--acc);color:#fff;border-bottom-right-radius:5px}
 .bub a{color:inherit;text-decoration:underline;cursor:pointer}
-.bub .t{display:block;font-size:11px;opacity:.65;margin-top:2px;text-align:right}
-.bub .cp{position:absolute;top:50%;transform:translateY(-50%);display:none;padding:3px 8px;font-size:11.5px;border-radius:7px}
-.bub.in .cp{left:calc(100% + 6px)}.bub.out .cp{right:calc(100% + 6px)}.bub:hover .cp{display:inline-flex}
+.bub .meta{display:flex;justify-content:flex-end;align-items:center;gap:10px;margin-top:3px;font-size:11px}
+.bub .meta .t{opacity:.65}
+.bub .cp{font:inherit;font-weight:600;padding:1px 7px;border-radius:6px;border:0;background:transparent;color:inherit;opacity:.7;cursor:pointer}
+.bub .cp:hover{opacity:1;background:color-mix(in srgb,currentColor 14%,transparent)}
 .mday{align-self:center;font-size:11.5px;color:var(--mute);margin:12px 0 6px;font-weight:600}
 .composer{flex:none;display:flex;gap:10px;align-items:flex-end;padding:12px 22px 16px;border-top:1px solid var(--line);background:var(--panel)}
 .composer textarea{min-height:42px;max-height:160px;resize:none;border-radius:12px}
@@ -2220,12 +2238,12 @@ function renderMessages(){const convs=convList(),w=view==='messages'?qWords():[]
  setH('chathead',c?`<div class="avatar" style="width:34px;height:34px">${devIcon(c.online?c.online.device:'unknown')}</div><div><b>${esc(c.name)}</b><div class="muted" style="font-size:12px">${c.online?'Online · '+esc(c.online.ip):'Offline. Messages send when it is back on this Wi-Fi with LanShare open.'}</div></div>`:'<span class="muted">Pick a device</span>');
  const list=msgs.filter(m=>keyOf(m)===chatKey);let out='',day=null;
  for(const m of list){const d=dayOf(m.time);if(d!==day){day=d;out+=`<div class="mday">${d}</div>`}
-  out+=`<div class="bub ${m.dir}">${w.length?hl(m.text,w):linkify(m.text)}<span class="t">${new Date(m.time*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</span><button class="cp bbtn" data-id="${m.id}" onclick="copyMsg(this.dataset.id)">Copy</button></div>`}
+  out+=`<div class="bub ${m.dir}">${w.length?hl(m.text,w):linkify(m.text)}<div class="meta"><button class="cp" data-id="${m.id}" onclick="copyMsg(this.dataset.id,this)">Copy</button><span class="t">${new Date(m.time*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</span></div></div>`}
  const before=shown.msgs;setH('msgs',out||(c?`<div class="empty" style="margin:auto"><div class="ic"><svg class="i"><use href="#i-text"/></svg></div>No messages with ${esc(c.name)} yet.<div class="muted">Write one below. Links open in your browser when clicked.</div></div>`:''));
  if(before!==shown.msgs)scrollChat(false);
  if(c&&document.hasFocus()&&c.last)localStorage.setItem('read:'+c.key,String(c.last.time));
  const ok=!!(c&&c.online);$('msginp').disabled=!ok;$('msgbtn').disabled=!ok;$('msginp').placeholder=c?(ok?'Write a message to '+c.name+' (Enter sends, Shift+Enter for a new line)':c.name+' is offline'):'Pick a device'}
-async function copyMsg(id){const m=msgs.find(x=>x.id===id);if(m&&await copy(m.text))toast('Copied to the clipboard.')}
+async function copyMsg(id,b){const m=msgs.find(x=>x.id===id);if(m&&await copy(m.text)){toast('Copied to the clipboard.');if(b){b.textContent='Copied';setTimeout(()=>{b.textContent='Copy'},1500)}}}
 async function sendMsg(){const inp=$('msginp'),text=inp.value,c=convList().find(c=>c.key===chatKey);if(!text.trim()||!c||!c.online)return;
  inp.value='';growInput();$('msgbtn').disabled=true;
  try{const r=await fetch('/api/send-text?peer='+c.online.id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});const d=await r.json();

@@ -1,11 +1,11 @@
 {
-  "version": "1.6.0",
-  "notes": "Messages: chat with each of your devices, and send text and links. From a trusted device they go straight to the clipboard.",
+  "version": "1.6.1",
+  "notes": "Copy button on messages stays visible. Update now works again when a newer version came out since the last check.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "6ed4612d1d27773ef0f30bd6709dbc4c89c4f43a205e4f8de3f5c49ed94f657f",
-      "size": 153747
+      "sha256": "37d327eb34b57ec7bf7715e73c4d64a4e7eaa996a922660bbbf8282394cc2866",
+      "size": 154497
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",
