@@ -31,7 +31,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.6.3"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.6.4"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -1763,7 +1763,7 @@ header.top h1{font-size:18px;font-weight:650;margin:0;flex:1;letter-spacing:-.01
 .view{flex:1;overflow:auto;padding:24px 26px 40px;display:none}.view.on{display:block}
 .wrap{max-width:1080px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
 .grid2{display:grid;grid-template-columns:minmax(0,.95fr) minmax(0,1.25fr);gap:18px;align-items:start}
-@media (max-width:920px){.grid2{grid-template-columns:1fr}#side{width:68px}#side .lbl,.brand span,.side-foot{display:none}nav a{justify-content:center}.badge{position:absolute;margin:-22px 0 0 22px}}
+@media (max-width:920px){#topupd span{display:none}.grid2{grid-template-columns:1fr}#side{width:68px}#side .lbl,.brand span,.side-foot{display:none}nav a{justify-content:center}.badge{position:absolute;margin:-22px 0 0 22px}}
 /* ---- cards and controls */
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:var(--shadow)}
 .card h2{font-size:12.5px;font-weight:650;color:var(--mute);text-transform:uppercase;letter-spacing:.06em;margin:0 0 14px;display:flex;align-items:center;gap:8px}
@@ -1905,6 +1905,7 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
 <symbol id="i-radar" viewBox="0 0 24 24"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16.1a5 5 0 0 1 7 0"/><path d="M1.4 9a16 16 0 0 1 21.2 0"/><circle cx="12" cy="20" r="1"/></symbol>
 <symbol id="i-in" viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></symbol>
 <symbol id="i-out" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></symbol>
 <symbol id="i-text" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></symbol>
 <symbol id="i-power" viewBox="0 0 24 24"><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><path d="M12 2v10"/></symbol>
 </defs></svg>
@@ -1925,6 +1926,7 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
 <div id="main">
  <header class="top"><h1 id="vtitle">Share</h1>
   <div class="search" id="searchbox"><svg class="i"><use href="#i-search"/></svg><input id="q" placeholder="Search devices" autocomplete="off" spellcheck="false"><kbd>Ctrl K</kbd></div>
+  <button id="topupd" onclick="topUpdate()" title="Check for updates" style="height:38px;border-radius:10px"><svg class="i"><use href="#i-refresh"/></svg><span>Check for updates</span></button>
   <button class="icon-btn" id="themebtn" onclick="cycleTheme()" title="Theme"><svg class="i"><use href="#i-moon"/></svg></button>
  </header>
 
@@ -2093,13 +2095,19 @@ async function takeStaged(){const r=await (await post('/api/staged/take')).json(
 function post(u){return fetch(u,{method:'POST'})}
 function setRecv(on){post('/api/receiving?on='+(on?1:0)).then(refresh);toast(on?'This laptop accepts files again.':'This laptop no longer accepts files.')}
 let myVersion=null,updating=false;
-function showUpdate(u){const a=u&&u.available;$('updcard').style.display=a&&!updating?'':'none';$('b-settings').style.display=a?'':'none';
+// Top bar button: "Check for updates", or "Update to X" when one is waiting.
+let topAvail=null;
+function topUI(){const b=$('topupd');if(topAvail){b.className='primary';b.title='Install LanShare '+topAvail.version;b.innerHTML='<svg class="i"><use href="#i-up"/></svg><span>Update to '+esc(topAvail.version)+'</span>'}
+ else{b.className='';b.title='Check for updates';b.innerHTML='<svg class="i"><use href="#i-refresh"/></svg><span>Check for updates</span>'}}
+async function topUpdate(){if(topAvail)return installUpdate();const b=$('topupd');b.disabled=true;b.querySelector('span').textContent='Checking…';
+ try{updResult(await (await post('/api/update/check')).json())}catch(e){toast('Could not check for updates.',true)}finally{b.disabled=false;topUI()}}
+function showUpdate(u){const a=u&&u.available;topAvail=a||null;if(!$('topupd').disabled)topUI();$('updcard').style.display=a&&!updating?'':'none';$('b-settings').style.display=a?'':'none';
  if(a){$('updtitle').textContent='LanShare '+a.version+' is available (you have '+myVersion+')';$('updnotes').textContent=a.notes||'';$('updstate').textContent='Version '+a.version+' is available.'}}
 async function checkUpdate(){const b=$('updbtn');b.disabled=true;b.textContent='Checking…';
  try{const r=await (await post('/api/update/check')).json();
   updResult(r)}
  catch(e){toast('Could not check for updates.',true)}finally{b.disabled=false;b.textContent='Check for updates'}}
-function updResult(r){if(r.needs_key)$('keyrow').style.display='';if(r.error)toast(r.error,true);else if(!r.available){toast('LanShare is up to date.');$('updstate').textContent='You have the latest version.'}else{showUpdate({available:r.available});toast('LanShare '+r.available.version+' is available. See the top of the Share page.')}}
+function updResult(r){if(r.needs_key)$('keyrow').style.display='';if(r.error)toast(r.error,true);else if(!r.available){toast('LanShare is up to date.');$('updstate').textContent='You have the latest version.'}else{showUpdate({available:r.available});toast('LanShare '+r.available.version+' is available. Click Update at the top to install it.')}}
 async function setKey(){const k=$('keyinp').value.trim();if(!k)return;
  try{const r=await (await fetch('/api/update/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:k})})).json();$('keyinp').value='';updResult(r)}catch(e){toast('Could not save the key.',true)}}
 async function installUpdate(){const b=$('updnow');b.disabled=true;b.textContent='Updating…';

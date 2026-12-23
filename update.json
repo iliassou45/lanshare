@@ -1,11 +1,11 @@
 {
-  "version": "1.6.3",
-  "notes": "Share page: recent messages and files show the last 3, with Show all and Show less.",
+  "version": "1.6.4",
+  "notes": "Check for updates is now in the top bar, next to search. When an update is waiting it says Update to (version).",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "28dfd719428cf0f583294543b391d51018943f5b56870a14167793d8b82190ad",
-      "size": 158007
+      "sha256": "89be0ac9e05d89f41f8ca82d725fd67fdc077d4e0262be91ef1c6bf926cef865",
+      "size": 159159
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",
