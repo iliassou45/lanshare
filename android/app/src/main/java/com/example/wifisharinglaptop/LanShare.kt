@@ -55,6 +55,9 @@ import kotlin.concurrent.thread
  *    its user taps Accept (200) or Decline (403), or OFFER_WAIT_MS passes (408). Older receivers answer 404.
  *  - continuing after a lost connection: every file has a random "tid"; GET /partial?tid= says how much arrived,
  *    the rest is sent with offset=, and POST /discard?tid= drops it when the sender cancels
+ *  - text and links (1.8.0, laptops 1.6.0): POST /text?from=&id= with {"text":"..."} and the X-LanShare-Key header.
+ *    It is shown, not asked about; from a trusted device it also goes to the clipboard. Older devices answer
+ *    404 (phone) or 403 "forbidden" (laptop).
  */
 const val APP = "lanshare/1"
 const val HTTP_PORT = 41817
@@ -64,6 +67,8 @@ private const val BUF = 256 * 1024
 private const val OFFER_WAIT_MS = 90_000L
 private const val APPROVE_MS = 300_000L
 private const val OFFER_CHANNEL = "offers"
+/** Longest text that can be sent or received, in characters. */
+const val TEXT_MAX = 100_000
 /** Seconds to wait between tries when the connection drops while sending. */
 private val RETRY_SECS = intArrayOf(2, 3, 5, 8, 15, 15, 30, 30)
 
@@ -83,6 +88,22 @@ data class PendingSend(val uris: List<Uri>, val peer: Peer, val names: List<Stri
                        /** Set when a whole folder was picked: its name, and each file's path inside it ("Trip/day 1/a.jpg"). */
                        val folder: String? = null, val sizes: List<Long>? = null)
 
+/** Text that arrived and is waiting to be shown. copied = it was put on the clipboard (trusted sender). */
+data class IncomingText(val key: String, val from: String, val text: String, val copied: Boolean, val chatKey: String)
+
+/** What another app handed to LanShare with its Share button: files, or else a text or link. */
+data class Shared(val uris: List<Uri>, val text: String?)
+
+/** First line of a text, shortened: how it shows up in lists. */
+fun textTitle(text: String): String {
+    val line = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return "(empty text)"
+    return if (line.length > 80) line.take(80) + "…" else line
+}
+
+fun isLink(text: String): Boolean = text.trim().let { t ->
+    (t.startsWith("http://", true) || t.startsWith("https://", true)) && t.none { it.isWhitespace() }
+}
+
 /** device is "laptop", "phone", or "unknown" (older LanShare versions don't say). */
 data class Peer(val id: String, val name: String, val ip: String, val port: Int, val lastSeen: Long, val device: String = "unknown")
 
@@ -100,7 +121,13 @@ data class Transfer(
     val note: String? = null,
     /** content:// address of the file (the saved copy for received files, the original for sent ones) */
     val uri: String? = null,
+    /** Set for a message (text or link) instead of a file; [name] is then its first line. */
+    val text: String? = null,
+    /** The other device's id, for messages: keeps one conversation per device even if it is renamed. */
+    val peerId: String? = null,
 ) {
+    /** Which conversation a message belongs to. */
+    val chatKey: String get() = peerId?.ifEmpty { null } ?: "name:$other"
     enum class Status { WAITING, RUNNING, DONE, FAILED }
     val fraction: Float get() = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
     val bytesPerSec: Double get() {
@@ -181,6 +208,24 @@ class LanShare private constructor(private val context: Context) {
     val offers = mutableStateListOf<Offer>()
     var pendingSend by mutableStateOf<PendingSend?>(null)
         private set
+    /** Texts that arrived, shown one at a time until the user closes them. */
+    val texts = mutableStateListOf<IncomingText>()
+    /** Conversation key -> time of the newest message the user has seen there. */
+    val readAt = mutableStateMapOf<String, Long>().apply {
+        val o = runCatching { JSONObject(prefs.getString("read", null) ?: "{}") }.getOrDefault(JSONObject())
+        for (k in o.keys()) put(k, o.optLong(k))
+    }
+    fun markRead(key: String, time: Long) {
+        if ((readAt[key] ?: 0L) >= time) return
+        readAt[key] = time
+        prefs.edit().putString("read", JSONObject(readAt.toMap() as Map<*, *>).toString()).apply()
+        texts.removeAll { it.chatKey == key }
+        notifications().cancel(4)
+    }
+    /** The conversation on screen, if any: its new messages need no notice. */
+    var openChat by mutableStateOf<String?>(null)
+    /** Files or text handed over by another app's Share button, until a device is picked or it is cancelled. */
+    var shared by mutableStateOf<Shared?>(null)
     /** Set by MainActivity: when false, an incoming offer also posts a notification. */
     @Volatile var inForeground = false
         set(on) { field = on; if (on) { arrived.clear(); notifications().cancel(2) } }
@@ -365,6 +410,7 @@ class LanShare private constructor(private val context: Context) {
             path == "/hello" -> respond(s, 200, JSONObject().put("app", APP).put("id", id).put("name", name).put("device", "phone"))
             path == "/upload" && (method == "PUT" || method == "POST") -> receive(s, input, headers, query)
             path == "/offer" && method == "POST" -> receiveOffer(s, input, headers, query)
+            path == "/text" && method == "POST" -> receiveText(s, input, headers, query)
             path == "/partial" -> reportPartial(s, query)
             path == "/discard" && method == "POST" -> discardPartial(s, query)
             path.startsWith("/browse/") && method == "GET" -> browse(s, path, query)
@@ -512,6 +558,102 @@ class LanShare private constructor(private val context: Context) {
         update(file.key) { it.copy(done = total, status = Transfer.Status.DONE) }
         if (!inForeground) notifyArrived(from, file.shown)
         respond(s, 200, JSONObject().put("ok", true).put("saved_as", file.shown.substringAfterLast('/')))
+    }
+
+    // ------------------------------------------------------------------ text and links
+    private fun receiveText(s: Socket, input: InputStream, headers: Map<String, String>, q: Map<String, String>) {
+        val length = headers["content-length"]?.toIntOrNull() ?: -1
+        if (length !in 1..(4 * TEXT_MAX + 1024)) return refuse(s, input, maxOf(length, 0).toLong(), 400, "bad text")
+        val buf = ByteArray(length)
+        var got = 0
+        while (got < length) { val n = input.read(buf, got, length - got); if (n < 0) break; got += n }
+        val text = runCatching { JSONObject(String(buf, 0, got)).optString("text") }.getOrNull()
+            ?.takeIf { it.isNotEmpty() && it.length <= TEXT_MAX } ?: return respond(s, 400, JSONObject().put("error", "bad text"))
+        if (!receiving) return respond(s, 403, JSONObject().put("error", "receiving is turned off"))
+        val from = (q["from"] ?: s.inetAddress.hostAddress ?: "?").take(64)
+        val sid = q["id"]?.takeIf { it.matches(Regex("[A-Za-z0-9-]{6,64}")) }
+        val copied = isTrusted(sid, keyHash(headers)) && copyText(text)
+        val key = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        ui {
+            val t = Transfer(key, textTitle(text), from, true, text.length.toLong(), text.length.toLong(), now,
+                Transfer.Status.DONE, text = text, peerId = sid)
+            transfers.add(0, t)
+            saveHistory()
+            texts.add(IncomingText(key, from, text, copied, t.chatKey))
+            while (texts.size > 20) texts.removeAt(0)
+        }
+        if (!inForeground) notifyText(from, text, copied)
+        respond(s, 200, JSONObject().put("ok", true).put("copied", copied))
+    }
+
+    /** Put text on the phone's clipboard. */
+    fun copyText(text: String): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("LanShare", text))
+    }.isSuccess
+
+    fun closeText(key: String) { texts.removeAll { it.key == key }; notifications().cancel(4) }
+
+    private fun notifyText(from: String, text: String, copied: Boolean) {
+        runCatching {
+            notifications().createNotificationChannel(android.app.NotificationChannel("arrived", "Received files", android.app.NotificationManager.IMPORTANCE_DEFAULT))
+            notifications().notify(4, androidx.core.app.NotificationCompat.Builder(context, "arrived")
+                .setSmallIcon(R.drawable.ic_text)
+                .setContentTitle("Message from $from" + if (copied) " (copied)" else "")
+                .setContentText(textTitle(text))
+                .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(text.take(1000)))
+                .setAutoCancel(true).setContentIntent(openApp(context)).build())
+        }
+    }
+
+    /** Send a text or link. It shows up in the transfer list like a file. */
+    fun sendText(peer: Peer, text: String) {
+        if (text.isBlank()) return
+        val key = UUID.randomUUID().toString()
+        val size = text.length.toLong()
+        transfers.add(0, Transfer(key, textTitle(text), peer.name, false, 0, size, System.currentTimeMillis(),
+            Transfer.Status.WAITING, note = "sending…", text = text, peerId = peer.id))
+        thread(isDaemon = true) {
+            val error = try {
+                val body = JSONObject().put("text", text.take(TEXT_MAX)).toString().toByteArray()
+                val c = URL("http://${peer.ip}:${peer.port}/text?from=" + URLEncoder.encode(name, "UTF-8") + "&id=" + id).openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.doOutput = true
+                c.connectTimeout = 5000
+                c.readTimeout = 20_000
+                c.setFixedLengthStreamingMode(body.size)
+                c.setRequestProperty("Content-Type", "application/json")
+                c.setRequestProperty("X-LanShare-Key", sendKey(peer.id))
+                c.outputStream.use { it.write(body) }
+                val code = c.responseCode
+                val reply = runCatching { (if (code == 200) c.inputStream else c.errorStream).bufferedReader().readText() }.getOrDefault("")
+                c.disconnect()
+                val why = runCatching { JSONObject(reply).optString("error") }.getOrNull()?.ifEmpty { null }
+                when {
+                    code == 200 -> null
+                    code == 404 || (code == 403 && why == "forbidden") -> "${peer.name} needs a newer LanShare to receive messages"
+                    else -> why ?: "not accepted ($code)"
+                }
+            } catch (e: Exception) {
+                "could not reach ${peer.name}: ${e.message ?: "error"}"
+            }
+            update(key) {
+                if (error == null) it.copy(done = size, status = Transfer.Status.DONE, note = null)
+                else it.copy(status = Transfer.Status.FAILED, error = error, note = null)
+            }
+        }
+    }
+
+    /** The user picked a device for what another app shared: send it straight away. */
+    fun sendShared(peer: Peer) {
+        val s = shared ?: return
+        shared = null
+        selectedPeer = peer.id
+        if (s.uris.isEmpty()) { sendText(peer, s.text ?: return); return }
+        val info = s.uris.map { describe(it) }
+        pendingSend = PendingSend(s.uris, peer, info.map { it.first }, info.sumOf { maxOf(it.second, 0L) })
+        confirmSend()
     }
 
     // ------------------------------------------------------------------ asking before receiving
@@ -952,7 +1094,8 @@ class LanShare private constructor(private val context: Context) {
             .forEach { t ->
                 arr.put(JSONObject().put("key", t.key).put("name", t.name).put("other", t.other)
                     .put("incoming", t.incoming).put("done", t.done).put("total", t.total)
-                    .put("startedAt", t.startedAt).put("status", t.status.name).put("error", t.error ?: "").put("uri", t.uri ?: ""))
+                    .put("startedAt", t.startedAt).put("status", t.status.name).put("error", t.error ?: "").put("uri", t.uri ?: "")
+                    .apply { t.text?.let { put("text", it) }; t.peerId?.let { put("peer", it) } })
             }
         val text = arr.toString()
         thread(isDaemon = true) {
@@ -979,6 +1122,8 @@ class LanShare private constructor(private val context: Context) {
                 status = runCatching { Transfer.Status.valueOf(o.optString("status")) }.getOrDefault(Transfer.Status.FAILED),
                 error = o.optString("error").ifEmpty { null },
                 uri = o.optString("uri").ifEmpty { null },
+                text = if (o.has("text")) o.optString("text") else null,
+                peerId = o.optString("peer").ifEmpty { null },
             ))
         }
     }
