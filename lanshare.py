@@ -202,7 +202,8 @@ LAST_UI = [0.0]          # last time the browser page polled /api/state
 # Text is shown, never run or opened by itself. From a trusted device it also goes straight to the clipboard.
 # Older receivers don't know /text: a phone answers 404, a laptop 403 "forbidden".
 TEXT_MAX = 100_000       # characters
-TEXTS = []               # received texts the page hasn't shown yet: {id, from, text, time, copied}
+TEXTS = []               # received texts the page hasn't shown yet: {id, from, peer, text, time, copied}
+MESSAGES_MAX = 1000      # newest messages the Messages page shows
 
 
 def text_title(text):
@@ -337,11 +338,12 @@ RUNNABLE = {".exe", ".msi", ".bat", ".cmd", ".com", ".scr", ".ps1", ".vbs", ".vb
             ".lnk", ".reg", ".pif", ".cpl", ".jar", ".py", ".pyw", ".msc", ".url", ".appref-ms", ".msix", ".appx"}
 
 
-def add_history(direction, name, size, other, path=None, folder=None, folder_path=None, batch="", text=None):
+def add_history(direction, name, size, other, path=None, folder=None, folder_path=None, batch="", text=None, peer=""):
     entry = {"id": uuid.uuid4().hex[:12], "dir": direction, "name": name, "size": size, "other": other,
              "time": time.time(), "path": path, "folder": folder, "folder_path": folder_path, "batch": batch}
-    if text is not None:                       # a text or link instead of a file (1.6.0+)
+    if text is not None:                       # a message: text or a link instead of a file (1.6.0+)
         entry["text"] = text
+        entry["peer"] = peer                   # the other device's id ("" for devices that don't send one)
     with LOCK:
         HISTORY.insert(0, entry)
         del HISTORY[HISTORY_MAX:]
@@ -601,6 +603,7 @@ def group_history(entries, limit):
                "can_show": bool(r["folder_path"] or r["path"])}
         if isinstance(r.get("text"), str):
             row["text"] = r["text"]
+            row["peer"] = r.get("peer") or ""
         out.append(row)
         if key:
             seen[key] = row
@@ -916,6 +919,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(body)
         if path.startswith("/api/browse"):         # look at a phone's photos/videos/files (phone must allow it)
             return self.browse_proxy(path, dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query)))
+        if path == "/api/messages":                # every conversation: texts sent and received, oldest first
+            with LOCK:
+                msgs = [{"id": r["id"], "dir": r["dir"], "other": r["other"], "peer": r.get("peer") or "",
+                         "text": r["text"], "time": r["time"]} for r in HISTORY if isinstance(r.get("text"), str)]
+            return self.send_json({"messages": msgs[:MESSAGES_MAX][::-1]})
         if path == "/api/state":
             LAST_UI[0] = time.time()
             with LOCK:
@@ -942,6 +950,8 @@ class Handler(BaseHTTPRequestHandler):
                                                for k, v in trusted_devices().items()],
                                    "incoming": incoming, "offers": offers, "outgoing": dict(OUTGOING),
                                    "texts": list(TEXTS),
+                                   "msg_stamp": next((f"{r['id']}:{len(HISTORY)}" for r in HISTORY
+                                                      if isinstance(r.get("text"), str)), ""),
                                    "to_stage": any(not f["taken"] for f in list(STAGED.values())),
                                    "windows": integrations(), "setup_done": bool(load_settings().get("setup_done")),
                                    "now": time.time()})
@@ -1293,13 +1303,15 @@ class Handler(BaseHTTPRequestHandler):
                 copied = set_clipboard(text)
             except Exception as e:
                 print(f"  ! clipboard: {e!r}")
-        add_history("in", text_title(text), len(text.encode("utf-8")), sender, text=text)
+        sid = "".join(c for c in q.get("id", "")[:64] if c.isalnum() or c == "-")
+        add_history("in", text_title(text), len(text.encode("utf-8")), sender, text=text, peer=sid)
         with LOCK:
-            TEXTS.append({"id": uuid.uuid4().hex[:12], "from": sender, "text": text, "time": time.time(), "copied": copied})
+            TEXTS.append({"id": uuid.uuid4().hex[:12], "from": sender, "peer": sid, "text": text, "time": time.time(),
+                          "copied": copied})
             del TEXTS[:-20]                    # a flood of texts must not pile up
         print(f"  <- text from {sender} ({ip}), {len(text)} characters" + (", copied" if copied else ""))
         if time.time() - LAST_UI[0] > 3:       # LanShare isn't open: say so next to the clock
-            TRAY.notify(f"Text from {sender}" + (" (copied)" if copied else ""), text_title(text), show=True)
+            TRAY.notify(f"Message from {sender}" + (" (copied)" if copied else ""), text_title(text), show=True)
         return self.send_json({"ok": True, "copied": copied})
 
     def send_text(self, q):
@@ -1325,11 +1337,11 @@ class Handler(BaseHTTPRequestHandler):
             print(f"  ! could not reach {peer['name']}: {e}")
             return self.send_json({"error": f"could not reach {peer['name']}. Is LanShare open there, on the same Wi-Fi?"}, 502)
         if resp.status == 404 or (resp.status == 403 and result.get("error") == "forbidden"):
-            return self.send_json({"error": f"{peer['name']} has an older LanShare that can't receive text. "
+            return self.send_json({"error": f"{peer['name']} has an older LanShare that can't receive messages. "
                                             "Update LanShare there first."}, 409)
         if resp.status != 200:
             return self.send_json({"error": result.get("error") or f"not accepted ({resp.status})"}, 403)
-        add_history("out", text_title(text), len(text.encode("utf-8")), peer["name"], text=text)
+        add_history("out", text_title(text), len(text.encode("utf-8")), peer["name"], text=text, peer=peer["id"])
         return self.send_json({"ok": True, "copied": bool(result.get("copied"))})
 
     def forward_offer(self, q):
@@ -1780,6 +1792,30 @@ textarea{font:inherit;width:100%;min-height:74px;max-height:260px;resize:vertica
 textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 20%,transparent)}
 .textview{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0 2px;font-size:14px;user-select:text}
 .ft.text{--c:#0d9488}
+/* ---- messages */
+#v-messages{padding:0;overflow:hidden}#v-messages.on{display:flex}
+.convs{width:280px;flex:none;border-right:1px solid var(--line);background:var(--panel);overflow:auto;padding:12px 10px}
+.conv{display:flex;align-items:center;gap:11px;padding:9px 10px;border-radius:11px;cursor:pointer;position:relative}
+.conv:hover{background:var(--line2)}.conv.sel{background:var(--acc-soft)}
+.conv .avatar{width:38px;height:38px;position:relative}.conv .online{position:absolute;right:-2px;bottom:-2px;border:2px solid var(--panel);box-shadow:none;width:11px;height:11px}
+.conv .pinfo span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv .badge{margin-left:0}
+.chat{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--bg)}
+.chat-head{height:58px;flex:none;display:flex;align-items:center;gap:11px;padding:0 22px;border-bottom:1px solid var(--line);background:var(--panel)}
+.chat-head b{font-size:15px}
+#msgs{flex:1;overflow:auto;padding:18px 22px;display:flex;flex-direction:column;gap:4px}
+.bub{max-width:min(560px,75%);padding:8px 12px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;position:relative;user-select:text;line-height:1.45}
+.bub.in{align-self:flex-start;background:var(--panel);border:1px solid var(--line);border-bottom-left-radius:5px}
+.bub.out{align-self:flex-end;background:var(--acc);color:#fff;border-bottom-right-radius:5px}
+.bub a{color:inherit;text-decoration:underline;cursor:pointer}
+.bub .t{display:block;font-size:11px;opacity:.65;margin-top:2px;text-align:right}
+.bub .cp{position:absolute;top:50%;transform:translateY(-50%);display:none;padding:3px 8px;font-size:11.5px;border-radius:7px}
+.bub.in .cp{left:calc(100% + 6px)}.bub.out .cp{right:calc(100% + 6px)}.bub:hover .cp{display:inline-flex}
+.mday{align-self:center;font-size:11.5px;color:var(--mute);margin:12px 0 6px;font-weight:600}
+.composer{flex:none;display:flex;gap:10px;align-items:flex-end;padding:12px 22px 16px;border-top:1px solid var(--line);background:var(--panel)}
+.composer textarea{min-height:42px;max-height:160px;resize:none;border-radius:12px}
+.toast.msg{cursor:pointer;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-left:4px solid var(--acc)}
+.toast.msg b{display:block}
 /* ---- transfers */
 .job{padding:12px 0;border-bottom:1px solid var(--line2)}.job:last-child{border-bottom:0}
 .bar{height:6px;background:var(--line2);border-radius:4px;overflow:hidden;margin-top:8px}
@@ -1852,6 +1888,7 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
  <div class="brand"><img src="/favicon.ico" alt=""><span>LanShare</span></div>
  <nav>
   <a data-v="share" class="on" onclick="go('share')"><svg class="i"><use href="#i-send"/></svg><span class="lbl">Share</span><span class="badge" id="b-share" style="display:none"></span></a>
+  <a data-v="messages" onclick="go('messages')"><svg class="i"><use href="#i-text"/></svg><span class="lbl">Messages</span><span class="badge" id="b-messages" style="display:none"></span></a>
   <a data-v="history" onclick="go('history')"><svg class="i"><use href="#i-hist"/></svg><span class="lbl">History</span><span class="badge" id="b-history" style="display:none"></span></a>
   <a data-v="settings" onclick="go('settings')"><svg class="i"><use href="#i-set"/></svg><span class="lbl">Settings</span><span class="badge dot" id="b-settings" style="display:none"></span></a>
  </nav>
@@ -1893,6 +1930,12 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
   </div>
   <div class="card" id="xfercard" style="display:none"><h2>Transfers<span class="sp"></span><button class="bbtn" id="clrdone" onclick="clearDone()" style="text-transform:none;letter-spacing:0">Clear finished</button></h2><div id="incoming"></div><div id="jobs"></div></div>
  </div></section>
+
+ <section class="view" id="v-messages">
+  <div class="convs" id="convs"></div>
+  <div class="chat"><div class="chat-head" id="chathead"></div><div id="msgs"></div>
+   <div class="composer"><textarea id="msginp" rows="1" maxlength="100000" placeholder="Write a message" oninput="growInput()" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendMsg()}"></textarea><button class="primary" id="msgbtn" onclick="sendMsg()"><svg class="i"><use href="#i-send"/></svg>Send</button></div></div>
+ </section>
 
  <section class="view" id="v-history"><div class="wrap"><div class="card">
   <div class="row" style="justify-content:space-between;margin-bottom:6px">
@@ -1957,11 +2000,11 @@ function dialog(title,text,ok,danger){return new Promise(res=>{$('dlgt').textCon
  if(danger){b.style.background='var(--bad)';b.style.borderColor='var(--bad)';b.style.color='#fff'}else{b.style.background=b.style.borderColor=b.style.color=''}
  const done=v=>{$('dlg').classList.remove('on');res(v)};b.onclick=()=>done(true);$('dlgno').onclick=()=>done(false);$('dlg').onclick=e=>{if(e.target.id==='dlg')done(false)};$('dlg').classList.add('on');b.focus()})}
 // ---- navigation, search, theme
-const TITLES={share:'Share',history:'History',settings:'Settings'},HOLD={share:'Search devices',history:'Search files and devices'};
+const TITLES={share:'Share',messages:'Messages',history:'History',settings:'Settings'},HOLD={share:'Search devices',messages:'Search messages',history:'Search files and devices'};
 function go(v){view=v;for(const a of document.querySelectorAll('nav a'))a.classList.toggle('on',a.dataset.v===v);
  for(const s of document.querySelectorAll('.view'))s.classList.toggle('on',s.id==='v-'+v);$('vtitle').textContent=TITLES[v];
  $('searchbox').style.visibility=v==='settings'?'hidden':'';$('q').placeholder=HOLD[v]||'';history.replaceState(null,'','#'+v);
- if(v==='history'){localStorage.setItem('seen',String(Date.now()/1000));$('b-history').style.display='none'}render()}
+ if(v==='history'){localStorage.setItem('seen',String(Date.now()/1000));$('b-history').style.display='none'}render();if(v==='messages'){loadMessages();scrollChat(true)}}
 $('q').oninput=()=>render();
 document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='f')){e.preventDefault();if(view==='settings')go('share');$('q').focus();$('q').select()}
  if(e.key==='Escape'&&document.activeElement===$('q')){$('q').value='';render();$('q').blur()}});
@@ -2000,7 +2043,7 @@ function renderPeers(){const w=qWords(),list=peers.filter(p=>matches(p.name+' '+
  $('nopeers').style.display=peers.length?'none':'';$('nomatch').style.display=peers.length&&!list.length?'':'none';
  $('pcount').textContent=peers.length?peers.length+' online':'';
  setH('peers',list.map(p=>`<div class="peer ${p.id===sel?'sel':''}" onclick="choose('${p.id}')"><div class="avatar">${devIcon(p.device)}</div><div class="pinfo"><b>${hl(p.name,w)}</b><span>${p.device==='phone'?'Phone':p.device==='laptop'?'Laptop':'Device'} · ${hl(p.ip,w)}</span></div>${p.device==='phone'?`<button class="bbtn" onclick="event.stopPropagation();openBrowser('${p.id}')">Browse</button>`:''}<span class="online" title="Online"></span></div>`).join(''))}
-function render(){renderPeers();renderHistory()}
+function render(){renderPeers();renderHistory();renderMessages()}
 async function setWin(k,on){const r=await post('/api/windows?'+k+'='+(on?1:0));if(!r.ok)toast((await r.json()).error,true);else toast(on?'Turned on.':'Turned off.');refresh()}
 async function setupAll(){const b=$('setupbtn');b.disabled=true;b.textContent='Turning on…';const r=await post('/api/windows?autostart=1&sendto=1');if(!r.ok)toast((await r.json()).error,true);else toast('LanShare now starts with Windows and is in the Send to menu.');b.disabled=false;b.textContent='Turn on both';refresh()}
 async function openItem(id,how){const r=await post('/api/history/open?id='+id+'&how='+how);if(!r.ok)toast((await r.json()).error,true)}
@@ -2035,11 +2078,11 @@ async function refresh(){try{const s=await (await fetch('/api/state')).json();la
  peers=s.peers;if(sel&&!peers.find(p=>p.id===sel))sel=null;
  if(!sel&&peers.length===1)sel=peers[0].id;
  const t=peers.find(p=>p.id===sel);$('target').textContent=t?'Sending to '+t.name:peers.length?'Pick a device on the left first':'';updStage();
- $('recv').checked=$('recv2').checked=s.me.receiving;showAsk((s.offers||[]).find(o=>!answered.has(o.id)));showTexts(s.texts);
+ $('recv').checked=$('recv2').checked=s.me.receiving;showAsk((s.offers||[]).find(o=>!answered.has(o.id)));showTexts(s.texts);if(s.msg_stamp!==msgStamp){msgStamp=s.msg_stamp;loadMessages()}
  $('incoming').innerHTML=s.incoming.map(r=>{const t=Math.max(s.now-r.start,.001);return `<div class="job"><div class="row" style="flex-wrap:nowrap"><svg class="i dirin" style="width:15px;height:15px"><use href="#i-in"/></svg><span style="flex:1;min-width:0;overflow-wrap:anywhere"><b>${esc(r.name)}</b> <span class="muted">from ${esc(r.from)} · ${fmt(r.got)} / ${fmt(r.total)} · ${fmt((r.got-r.base)/t)}/s</span></span></div><div class="bar"><i style="width:${r.total?r.got/r.total*100:0}%"></i></div></div>`}).join('');
  $('xfercard').style.display=s.incoming.length||$('jobs').children.length?'':'none';
  const active=s.incoming.length+queue.length+(busy?1:0);$('b-share').textContent=active;$('b-share').style.display=active?'':'none';
- hist=s.history;const seen=+localStorage.getItem('seen')||0,fresh=hist.filter(r=>r.dir==='in'&&r.time>seen).length;
+ hist=s.history;const seen=+localStorage.getItem('seen')||0,fresh=hist.filter(r=>r.dir==='in'&&r.text==null&&r.time>seen).length;
  $('b-history').textContent=fresh;$('b-history').style.display=fresh&&view!=='history'?'':'none';if(view==='history')localStorage.setItem('seen',String(s.now));
  render();
  outgoing=s.outgoing;if(current&&current.f._pid&&outgoing[current.tid]!=null)current.show(outgoing[current.tid]);
@@ -2140,7 +2183,10 @@ async function sendText(){const inp=$('textinp'),text=inp.value,t=peers.find(p=>
 async function copy(text){try{await navigator.clipboard.writeText(text);return true}catch(e){
  const a=document.createElement('textarea');a.value=text;document.body.appendChild(a);a.select();const ok=document.execCommand('copy');a.remove();return ok}}
 let textShown=null,textQueue=[];const textsSeen=new Set();
-function showTexts(list){for(const t of list||[])if(!textsSeen.has(t.id)){textsSeen.add(t.id);textQueue.push(t)}if(!textShown&&textQueue.length)openText(textQueue.shift())}
+function showTexts(list){for(const t of list||[])if(!textsSeen.has(t.id)){textsSeen.add(t.id);post('/api/text/seen?id='+t.id);
+  const key=t.peer||'name:'+t.from;if(view==='messages'&&chatKey===key&&document.hasFocus())continue;
+  const el=document.createElement('div');el.className='toast msg';el.innerHTML=`<b>${esc(t.from)}${t.copied?' <span class="muted" style="font-weight:400">· copied</span>':''}</b>${esc(t.text.length>140?t.text.slice(0,140)+'…':t.text)}`;
+  el.onclick=()=>{el.remove();openChat(key)};$('toasts').appendChild(el);setTimeout(()=>el.remove(),8000)}}
 function openText(t){textShown=t;$('txtt').textContent=(t.dir==='out'?'Text to ':'Text from ')+t.from;$('txtv').textContent=t.text;
  $('txtq').textContent=t.copied?'Already copied to this laptop\'s clipboard.':t.time?when(t.time):'';$('txtlink').style.display=isLink(t.text)?'':'none';
  $('txtcopy').textContent='Copy';$('txt').classList.add('on');$('txtcopy').focus();if(t.id&&!t.hist)post('/api/text/seen?id='+t.id)}
@@ -2150,6 +2196,42 @@ function openLink(){if(textShown&&isLink(textShown.text))post('/api/open-link?ur
 function viewText(id){const r=hist.find(x=>x.id===id);if(r)openText({id,hist:true,from:r.other,dir:r.dir,text:r.text,time:r.time})}
 async function copyHist(id){const r=hist.find(x=>x.id===id);if(r&&await copy(r.text))toast('Copied to the clipboard.')}
 $('txt').onclick=e=>{if(e.target.id==='txt')closeText()};
+// ---- Messages: one conversation per device, built from the texts in History
+let msgs=[],msgStamp=null,chatKey=null,msgLoading=false;
+const keyOf=m=>m.peer||'name:'+m.other;
+async function loadMessages(){if(msgLoading)return;msgLoading=true;try{msgs=(await (await fetch('/api/messages')).json()).messages}catch(e){}finally{msgLoading=false}renderMessages()}
+function readAt(k){return +localStorage.getItem('read:'+k)||0}
+function convList(){const by={};
+ for(const m of msgs){const k=keyOf(m),c=by[k]||(by[k]={key:k,name:m.other,peer:m.peer,last:null,unread:0});c.name=m.other;c.last=m;if(m.dir==='in'&&m.time>readAt(k))c.unread++}
+ for(const p of peers){const k=by[p.id]?p.id:Object.keys(by).find(k=>k==='name:'+p.name&&!by[k].peer)||p.id;const c=by[k]||(by[k]={key:k,name:p.name,peer:p.id,last:null,unread:0});c.name=p.name;c.online=p}
+ return Object.values(by).sort((a,b)=>(b.last?b.last.time:0)-(a.last?a.last.time:0)||a.name.localeCompare(b.name))}
+function linkify(t){return esc(t).replace(/https?:\/\/[^\s<"]+/g,u=>`<a data-u="${u}" onclick="post('/api/open-link?url='+encodeURIComponent(this.dataset.u.replace(/&amp;/g,'&')))">${u}</a>`)}
+function openChat(k){chatKey=k;if(view!=='messages')go('messages');else{renderMessages();scrollChat(true)}$('msginp').focus()}
+function scrollChat(force){const b=$('msgs');if(force||b.scrollHeight-b.scrollTop-b.clientHeight<80)requestAnimationFrame(()=>b.scrollTop=b.scrollHeight)}
+function growInput(){const t=$('msginp');t.style.height='auto';t.style.height=Math.min(t.scrollHeight,160)+'px'}
+function renderMessages(){const convs=convList(),w=view==='messages'?qWords():[];
+ const unread=convs.reduce((a,c)=>a+c.unread,0);$('b-messages').textContent=unread;$('b-messages').style.display=unread&&!(view==='messages'&&convs.length===1)?'':'none';
+ if(view!=='messages')return;
+ if(!chatKey||!convs.find(c=>c.key===chatKey))chatKey=(convs[0]||{}).key||null;
+ const shownConvs=convs.filter(c=>!w.length||matches(c.name,w)||msgs.some(m=>keyOf(m)===c.key&&matches(m.text,w)));
+ setH('convs',shownConvs.length?shownConvs.map(c=>`<div class="conv ${c.key===chatKey?'sel':''}" data-k="${esc(c.key)}" onclick="openChat(this.dataset.k)"><div class="avatar">${devIcon(c.online?c.online.device:'unknown')}${c.online?'<span class="online"></span>':''}</div><div class="pinfo"><b>${esc(c.name)}</b><span>${c.last?(c.last.dir==='out'?'You: ':'')+esc(c.last.text.slice(0,80)):c.online?'Online · say hello':'Offline'}</span></div>${c.unread&&c.key!==chatKey?`<span class="badge">${c.unread}</span>`:''}</div>`).join('')
+  :`<div class="empty"><div class="ic"><svg class="i"><use href="#i-text"/></svg></div>${w.length?'No conversation matches.':'No devices yet. Open LanShare on another device on this Wi-Fi.'}</div>`);
+ const c=convs.find(c=>c.key===chatKey);
+ setH('chathead',c?`<div class="avatar" style="width:34px;height:34px">${devIcon(c.online?c.online.device:'unknown')}</div><div><b>${esc(c.name)}</b><div class="muted" style="font-size:12px">${c.online?'Online · '+esc(c.online.ip):'Offline. Messages send when it is back on this Wi-Fi with LanShare open.'}</div></div>`:'<span class="muted">Pick a device</span>');
+ const list=msgs.filter(m=>keyOf(m)===chatKey);let out='',day=null;
+ for(const m of list){const d=dayOf(m.time);if(d!==day){day=d;out+=`<div class="mday">${d}</div>`}
+  out+=`<div class="bub ${m.dir}">${w.length?hl(m.text,w):linkify(m.text)}<span class="t">${new Date(m.time*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</span><button class="cp bbtn" data-id="${m.id}" onclick="copyMsg(this.dataset.id)">Copy</button></div>`}
+ const before=shown.msgs;setH('msgs',out||(c?`<div class="empty" style="margin:auto"><div class="ic"><svg class="i"><use href="#i-text"/></svg></div>No messages with ${esc(c.name)} yet.<div class="muted">Write one below. Links open in your browser when clicked.</div></div>`:''));
+ if(before!==shown.msgs)scrollChat(false);
+ if(c&&document.hasFocus()&&c.last)localStorage.setItem('read:'+c.key,String(c.last.time));
+ const ok=!!(c&&c.online);$('msginp').disabled=!ok;$('msgbtn').disabled=!ok;$('msginp').placeholder=c?(ok?'Write a message to '+c.name+' (Enter sends, Shift+Enter for a new line)':c.name+' is offline'):'Pick a device'}
+async function copyMsg(id){const m=msgs.find(x=>x.id===id);if(m&&await copy(m.text))toast('Copied to the clipboard.')}
+async function sendMsg(){const inp=$('msginp'),text=inp.value,c=convList().find(c=>c.key===chatKey);if(!text.trim()||!c||!c.online)return;
+ inp.value='';growInput();$('msgbtn').disabled=true;
+ try{const r=await fetch('/api/send-text?peer='+c.online.id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});const d=await r.json();
+  if(!r.ok){if(!inp.value)inp.value=text;throw new Error(d.error||'not sent')}await loadMessages();scrollChat(true)}
+ catch(e){toast(e.message||'Could not send the message',true)}finally{$('msgbtn').disabled=false;inp.focus()}}
+window.addEventListener('focus',()=>{if(view==='messages')renderMessages()});
 // ---- someone wants to send us files
 let askId=null;const answered=new Set();
 function showAsk(o){if(!o){if(askId){askId=null;$('ask').classList.remove('on');document.title='LanShare'}return}

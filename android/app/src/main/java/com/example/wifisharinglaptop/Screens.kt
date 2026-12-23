@@ -48,7 +48,7 @@ import java.util.Calendar
 import java.util.Date
 
 private enum class Tab(val label: String, @param:DrawableRes val icon: Int) {
-    SEND("Share", R.drawable.ic_send), HISTORY("History", R.drawable.ic_history), SETTINGS("Settings", R.drawable.ic_settings)
+    SEND("Share", R.drawable.ic_send), MESSAGES("Messages", R.drawable.ic_text), HISTORY("History", R.drawable.ic_history), SETTINGS("Settings", R.drawable.ic_settings)
 }
 
 private val Transfer.active get() = status == Transfer.Status.WAITING || status == Transfer.Status.RUNNING
@@ -68,14 +68,34 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
             if (mime.startsWith("image/") || mime.startsWith("video/")) viewing = t else openWithApp(context, t, mime)
         }
     }
+    var chat by rememberSaveable { mutableStateOf<String?>(null) }
+    SideEffect { share.openChat = if (tab == Tab.MESSAGES) chat else null }
     BackHandler(enabled = tab != Tab.SEND) { tab = Tab.SEND }
+    BackHandler(enabled = tab == Tab.MESSAGES && chat != null) { chat = null }
+    // A message arrived while its conversation is not on screen: a short notice with Open.
+    val snackbar = remember { SnackbarHostState() }
+    val notice = share.texts.firstOrNull { it.chatKey != share.openChat }
+    LaunchedEffect(notice?.key) {
+        val n = notice ?: return@LaunchedEffect
+        val r = snackbar.showSnackbar("${n.from}: ${textTitle(n.text)}" + if (n.copied) " (copied)" else "",
+            actionLabel = "Open", withDismissAction = true, duration = SnackbarDuration.Long)
+        share.closeText(n.key)
+        if (r == SnackbarResult.ActionPerformed) { tab = Tab.MESSAGES; chat = n.chatKey }
+    }
+    val unread = share.transfers.count { it.text != null && it.incoming && it.startedAt > (share.readAt[it.chatKey] ?: 0L) }
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             NavigationBar {
                 Tab.entries.forEach { t ->
                     NavigationBarItem(
                         selected = tab == t, onClick = { tab = t },
-                        icon = { Icon(painterResource(t.icon), contentDescription = null) }, label = { Text(t.label) },
+                        icon = {
+                            if (t == Tab.MESSAGES && unread > 0) BadgedBox(badge = { Badge { Text("$unread") } }) {
+                                Icon(painterResource(t.icon), contentDescription = null)
+                            } else Icon(painterResource(t.icon), contentDescription = null)
+                        },
+                        label = { Text(t.label) },
                     )
                 }
             }
@@ -89,6 +109,7 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
             when (tab) {
                 Tab.SEND -> SendScreen(share, page, pickMedia, pickFiles, pickFolder, open,
                     showHistory = { tab = Tab.HISTORY }, showSettings = { tab = Tab.SETTINGS })
+                Tab.MESSAGES -> MessagesScreen(share, page, chat, onChat = { chat = it }, onOpen = open)
                 Tab.HISTORY -> HistoryScreen(share, page, open)
                 Tab.SETTINGS -> SettingsScreen(share, page, allowBrowse)
             }
@@ -96,7 +117,7 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
     }
     viewing?.let { v -> MediaViewer(v, share.mimeOf(v), onClose = { viewing = null }) }
     reading?.let { t ->
-        TextViewer(share, (if (t.incoming) "Text from " else "Text to ") + t.other, t.text ?: "", copied = false) { reading = null }
+        TextViewer(share, (if (t.incoming) "Message from " else "Message to ") + t.other, t.text ?: "", copied = false) { reading = null }
     }
     Questions(share)
 }
@@ -104,9 +125,6 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
 /** "X wants to send you files", "Send to X?", texts that arrived and what another app shared, over any screen. */
 @Composable
 private fun Questions(share: LanShare) {
-    share.texts.firstOrNull()?.let { t ->
-        TextViewer(share, "Text from ${t.from}", t.text, t.copied) { share.closeText(t.key) }
-    }
     share.shared?.let { ShareChooser(share, it) }
     share.offers.firstOrNull()?.let { o ->
         var always by remember(o.id) { mutableStateOf(false) }
@@ -378,6 +396,128 @@ private fun TextViewer(share: LanShare, title: String, text: String, copied: Boo
         },
         dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
     )
+}
+
+// ---------------------------------------------------------------------- Messages
+private data class Conversation(val key: String, val name: String, val last: Transfer?, val unread: Int, val online: Peer?)
+
+private fun conversations(share: LanShare): List<Conversation> {
+    val msgs = share.transfers.filter { it.text != null }       // newest first
+    val out = linkedMapOf<String, Conversation>()
+    for (m in msgs) {
+        val c = out[m.chatKey]
+        val unread = if (m.incoming && m.startedAt > (share.readAt[m.chatKey] ?: 0L)) 1 else 0
+        out[m.chatKey] = c?.copy(unread = c.unread + unread) ?: Conversation(m.chatKey, m.other, m, unread, null)
+    }
+    for (p in share.peers.values) {
+        val key = if (p.id in out) p.id else out.keys.firstOrNull { it == "name:${p.name}" } ?: p.id
+        out[key] = out[key]?.copy(name = p.name, online = p) ?: Conversation(key, p.name, null, 0, p)
+    }
+    return out.values.sortedWith(compareByDescending<Conversation> { it.last?.startedAt ?: 0L }.thenBy { it.name.lowercase() })
+}
+
+@Composable
+private fun MessagesScreen(share: LanShare, modifier: Modifier, chat: String?, onChat: (String?) -> Unit, onOpen: (Transfer) -> Unit) {
+    val all = conversations(share)
+    val c = chat?.let { k -> all.firstOrNull { it.key == k } }
+    if (c == null) {
+        LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item { PageTitle("Messages") }
+            if (all.isEmpty()) item {
+                Empty(R.drawable.ic_text, "No devices yet", "Open LanShare on a laptop or another phone on this Wi-Fi to send it messages.")
+            }
+            items(all, key = { it.key }) { conv ->
+                Panel(Modifier.clip(cardShape).clickable { onChat(conv.key) }) {
+                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box {
+                            Icon(painterResource(when (conv.online?.device) {
+                                "laptop" -> R.drawable.ic_device_laptop
+                                "phone" -> R.drawable.ic_device_phone
+                                else -> R.drawable.ic_device_unknown
+                            }), null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
+                            if (conv.online != null) Box(Modifier.size(10.dp).align(Alignment.BottomEnd).background(Color(0xFF22C55E), CircleShape))
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(conv.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(conv.last?.let { (if (it.incoming) "" else "You: ") + (it.text ?: "").replace('\n', ' ') }
+                                ?: if (conv.online != null) "Online · say hello" else "Offline",
+                                style = MaterialTheme.typography.bodyMedium, color = muted(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (conv.unread > 0) Badge { Text("${conv.unread}") }
+                    }
+                }
+            }
+        }
+        return
+    }
+    ChatScreen(share, modifier, c, onBack = { onChat(null) }, onOpen = onOpen)
+}
+
+@Composable
+private fun ChatScreen(share: LanShare, modifier: Modifier, c: Conversation, onBack: () -> Unit, onOpen: (Transfer) -> Unit) {
+    val msgs = share.transfers.filter { it.text != null && it.chatKey == c.key }.reversed()     // oldest first
+    val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    var draft by rememberSaveable(c.key) { mutableStateOf("") }
+    LaunchedEffect(msgs.size) { if (msgs.isNotEmpty()) list.scrollToItem(msgs.size - 1) }
+    val newest = msgs.lastOrNull { it.incoming }?.startedAt ?: 0L
+    LaunchedEffect(c.key, newest) { if (newest > 0) share.markRead(c.key, newest) }
+    Column(modifier) {
+        Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("‹ Back") }
+            Column(Modifier.weight(1f)) {
+                Text(c.name, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (c.online != null) "Online" else "Offline: open LanShare there, on this Wi-Fi",
+                    style = MaterialTheme.typography.bodySmall, color = muted())
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (msgs.isEmpty()) item {
+                Empty(R.drawable.ic_text, "No messages yet", "Write one below. Tap a message to copy it or open its link.")
+            }
+            items(msgs, key = { it.key }) { m -> Bubble(m) { onOpen(m) } }
+        }
+        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Bottom) {
+            OutlinedTextField(
+                draft, { draft = it.take(TEXT_MAX) }, Modifier.weight(1f), maxLines = 5, enabled = c.online != null,
+                placeholder = { Text(if (c.online != null) "Message" else "${c.name} is offline") }, shape = RoundedCornerShape(24.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            FilledIconButton(
+                onClick = { c.online?.let { p -> share.sendText(p, draft); draft = "" } },
+                enabled = c.online != null && draft.isNotBlank(), modifier = Modifier.size(52.dp),
+            ) { Icon(painterResource(R.drawable.ic_send), "Send") }
+        }
+    }
+}
+
+@Composable
+private fun Bubble(m: Transfer, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val mine = !m.incoming
+    val shape = RoundedCornerShape(18.dp, 18.dp, if (mine) 4.dp else 18.dp, if (mine) 18.dp else 4.dp)
+    Box(Modifier.fillMaxWidth(), contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart) {
+        Surface(
+            shape = shape, color = if (mine) colors.primary else colors.surfaceContainerHigh,
+            modifier = Modifier.widthIn(max = 300.dp).clip(shape).clickable(onClick = onClick),
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Text(m.text ?: "", color = if (mine) colors.onPrimary else colors.onSurface,
+                    textDecoration = if (isLink(m.text ?: "")) androidx.compose.ui.text.style.TextDecoration.Underline else null)
+                val status = when (m.status) {
+                    Transfer.Status.WAITING, Transfer.Status.RUNNING -> "sending…"
+                    Transfer.Status.FAILED -> "not sent: ${m.error ?: "error"}"
+                    Transfer.Status.DONE -> DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(m.startedAt))
+                }
+                Text(status, style = MaterialTheme.typography.labelSmall,
+                    color = if (m.status == Transfer.Status.FAILED) (if (mine) colors.onPrimary else colors.error)
+                    else (if (mine) colors.onPrimary else colors.onSurfaceVariant).copy(alpha = 0.75f),
+                    modifier = Modifier.align(Alignment.End))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------- History

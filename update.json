@@ -1,11 +1,11 @@
 {
   "version": "1.6.0",
-  "notes": "Send text and links: type or paste them on the Share page. From a trusted device they go straight to the clipboard.",
+  "notes": "Messages: chat with each of your devices, and send text and links. From a trusted device they go straight to the clipboard.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "805b68fa32f5bdc4951322ddc8155b71bc3313c7afc2a6b22dc24a2f886bb4f1",
-      "size": 144097
+      "sha256": "6ed4612d1d27773ef0f30bd6709dbc4c89c4f43a205e4f8de3f5c49ed94f657f",
+      "size": 153747
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",

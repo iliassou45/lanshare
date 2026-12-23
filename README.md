@@ -28,7 +28,7 @@ Open LanShare on both devices, on the same Wi-Fi. After that, both the laptop an
 
 ## What it can do
 - Files and whole folders, with their subfolders.
-- **Text and links**: type or paste in "Text or a link" on the laptop, or tap **Text or link** on the phone. It arrives in a window with Copy (and Open link for web links). From a trusted device it is also put on the clipboard right away, ready to paste. Needs laptop 1.6.0 or phone 1.8.0 on both sides.
+- **Messages**: a chat with each of your devices (the Messages page on the laptop, the Messages tab on the phone). Send text and links; tap or click a message to copy it, links open in the browser. A message from a trusted device is also put on the clipboard right away, ready to paste. Needs laptop 1.6.0 or phone 1.8.0 on both sides.
 - **Share from any phone app**: in Gallery, WhatsApp, Chrome and so on, tap Share, then LanShare, then the device.
 - If the Wi-Fi drops, it continues by itself where it stopped. **Cancel** stops a transfer, **Try again** restarts a failed one.
 - **History** of sent and received files, with Open and Show in folder. It is kept after a restart.
@@ -59,7 +59,7 @@ Open LanShare on both devices, on the same Wi-Fi. After that, both the laptop an
 - `icon/`: app icon sources (SVG, PNG, ICO).
 
 ## The app
-Three pages in the sidebar: **Share** (devices, drop zone, transfers), **History** (grouped by day, with filters for received, sent, folders, photos, videos, documents and text) and **Settings** (name, accept files, save folder, theme, Windows options, trusted devices, updates, quit). Search with **Ctrl+K**. The theme follows Windows by default; the sun/moon button or Settings switches light and dark.
+Four pages in the sidebar: **Share** (devices, drop zone, a box for text, transfers), **Messages** (one conversation per device), **History** (grouped by day, with filters for received, sent, folders, photos, videos, documents and text) and **Settings** (name, accept files, save folder, theme, Windows options, trusted devices, updates, quit). Search with **Ctrl+K**. The theme follows Windows by default; the sun/moon button or Settings switches light and dark.
 
 ## Updates
 LanShare checks GitHub for a newer version a minute after it starts and every 6 hours, and the
