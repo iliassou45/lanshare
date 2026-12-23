@@ -48,7 +48,7 @@ import java.util.Calendar
 import java.util.Date
 
 private enum class Tab(val label: String, @param:DrawableRes val icon: Int) {
-    SEND("Share", R.drawable.ic_send), MESSAGES("Messages", R.drawable.ic_text), HISTORY("History", R.drawable.ic_history), SETTINGS("Settings", R.drawable.ic_settings)
+    SEND("Home", R.drawable.ic_home), MESSAGES("Messages", R.drawable.ic_text), HISTORY("Files", R.drawable.ic_folder), SETTINGS("Settings", R.drawable.ic_settings)
 }
 
 private val Transfer.active get() = status == Transfer.Status.WAITING || status == Transfer.Status.RUNNING
@@ -108,10 +108,11 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
             val page = Modifier.widthIn(max = 640.dp).fillMaxSize()
             when (tab) {
                 Tab.SEND -> SendScreen(share, page, pickMedia, pickFiles, pickFolder, open,
-                    showHistory = { tab = Tab.HISTORY }, showSettings = { tab = Tab.SETTINGS })
-                Tab.MESSAGES -> MessagesScreen(share, page, chat, onChat = { chat = it }, onOpen = open)
-                Tab.HISTORY -> HistoryScreen(share, page, open)
-                Tab.SETTINGS -> SettingsScreen(share, page, allowBrowse)
+                    showHistory = { tab = Tab.HISTORY }, showSettings = { tab = Tab.SETTINGS },
+                    showMessage = { key -> tab = Tab.MESSAGES; chat = key })
+                Tab.MESSAGES -> MessagesScreen(share, page, chat, onChat = { chat = it }, onOpen = open, goHome = { tab = Tab.SEND })
+                Tab.HISTORY -> HistoryScreen(share, page, open, goHome = { tab = Tab.SEND })
+                Tab.SETTINGS -> SettingsScreen(share, page, allowBrowse, goHome = { tab = Tab.SEND })
             }
         }
     }
@@ -191,7 +192,7 @@ private fun FileList(intro: String, names: List<String>) = Column(verticalArrang
 @Composable
 private fun SendScreen(
     share: LanShare, modifier: Modifier, pickMedia: () -> Unit, pickFiles: () -> Unit, pickFolder: () -> Unit,
-    open: (Transfer) -> Unit, showHistory: () -> Unit, showSettings: () -> Unit,
+    open: (Transfer) -> Unit, showHistory: () -> Unit, showSettings: () -> Unit, showMessage: (String?) -> Unit,
 ) {
     val context = LocalContext.current
     val tick = rememberTick()
@@ -239,7 +240,7 @@ private fun SendScreen(
                 }
             }
         }
-        items(peers, key = { it.id }) { p -> DeviceCard(p, p.id == target?.id) { share.selectedPeer = p.id } }
+        items(peers, key = { it.id }) { p -> DeviceCard(p, p.id == target?.id, p.id in share.trusted) { share.selectedPeer = p.id } }
         item {
             Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SectionTitle(if (target == null) "Choose a device to send to" else "Send to ${target.name}")
@@ -254,22 +255,39 @@ private fun SendScreen(
                 }
             }
         }
-        val active = share.transfers.filter { it.active }
-        val shown = active + share.transfers.filter { !it.active }.take(3)
-        if (shown.isNotEmpty()) {
-            item {
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SectionTitle(if (active.isEmpty()) "Recent" else "Transfers", Modifier.weight(1f))
-                    TextButton(onClick = showHistory) { Text("See all") }
-                }
+        val active = share.transfers.filter { it.active && it.text == null }
+        if (active.isNotEmpty()) {
+            item { SectionTitle("Transfers", Modifier.padding(top = 4.dp)) }
+            items(active, key = { it.key }) { TransferCard(it, tick, showDate = true, onOpen = open) }
+        }
+        // Only the newest message and the newest file: their tabs have the rest.
+        val lastMessage = share.transfers.firstOrNull { it.text != null }
+        val lastFile = share.transfers.firstOrNull { it.text == null && !it.active }
+        item {
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                SectionTitle("Latest message", Modifier.weight(1f))
+                TextButton(onClick = { showMessage(null) }) { Text("Open Messages") }
             }
-            items(shown, key = { it.key }) { TransferCard(it, tick, showDate = true, onOpen = open) }
+        }
+        item {
+            if (lastMessage == null) Text("No messages yet.", style = MaterialTheme.typography.bodyMedium, color = muted())
+            else TransferCard(lastMessage, tick, showDate = true) { showMessage(it.chatKey) }
+        }
+        item {
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                SectionTitle("Latest file", Modifier.weight(1f))
+                TextButton(onClick = showHistory) { Text("Open Files") }
+            }
+        }
+        item {
+            if (lastFile == null) Text("No files yet.", style = MaterialTheme.typography.bodyMedium, color = muted())
+            else TransferCard(lastFile, tick, showDate = true, onOpen = open)
         }
     }
 }
 
 @Composable
-private fun DeviceCard(p: Peer, selected: Boolean, onClick: () -> Unit) {
+private fun DeviceCard(p: Peer, selected: Boolean, trusted: Boolean = false, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = cardShape,
@@ -286,11 +304,13 @@ private fun DeviceCard(p: Peer, selected: Boolean, onClick: () -> Unit) {
                 }),
                 null, Modifier.size(28.dp), tint = colors.primary,
             )
-            Spacer(Modifier.width(14.dp))
+            if (trusted) Icon(painterResource(R.drawable.ic_shield), "Trusted", Modifier.offset(x = (-10).dp, y = 10.dp).size(16.dp),
+                tint = Color(0xFF16A34A))
+            Spacer(Modifier.width(if (trusted) 4.dp else 14.dp))
             Column(Modifier.weight(1f)) {
                 Text(p.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     color = if (selected) colors.onPrimaryContainer else colors.onSurface)
-                Text(when (p.device) { "laptop" -> "Laptop"; "phone" -> "Phone"; else -> "Device" } + " · ${p.ip}",
+                Text(when (p.device) { "laptop" -> "Laptop"; "phone" -> "Phone"; else -> "Device" } + " · ${p.ip}" + if (trusted) " · trusted" else "",
                     style = MaterialTheme.typography.bodyMedium, color = if (selected) colors.onPrimaryContainer else muted())
             }
             if (selected) Icon(painterResource(R.drawable.ic_check), null, tint = colors.primary)
@@ -327,7 +347,7 @@ private fun ShareChooser(share: LanShare, s: Shared) {
                     Text("Looking for devices… Open LanShare on the laptop or other phone too.", style = MaterialTheme.typography.bodyMedium)
                 }
                 Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    peers.forEach { p -> DeviceCard(p, false) { share.sendShared(p) } }
+                    peers.forEach { p -> DeviceCard(p, false, p.id in share.trusted) { share.sendShared(p) } }
                 }
             }
         },
@@ -417,12 +437,12 @@ private fun conversations(share: LanShare): List<Conversation> {
 }
 
 @Composable
-private fun MessagesScreen(share: LanShare, modifier: Modifier, chat: String?, onChat: (String?) -> Unit, onOpen: (Transfer) -> Unit) {
+private fun MessagesScreen(share: LanShare, modifier: Modifier, chat: String?, onChat: (String?) -> Unit, onOpen: (Transfer) -> Unit, goHome: () -> Unit) {
     val all = conversations(share)
     val c = chat?.let { k -> all.firstOrNull { it.key == k } }
     if (c == null) {
         LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            item { PageTitle("Messages") }
+            item { HomeButton(goHome); PageTitle("Messages") }
             if (all.isEmpty()) item {
                 Empty(R.drawable.ic_text, "No devices yet", "Open LanShare on a laptop or another phone on this Wi-Fi to send it messages.")
             }
@@ -522,11 +542,14 @@ private fun Bubble(m: Transfer, onClick: () -> Unit) {
 
 // ---------------------------------------------------------------------- History
 private val documents = setOf("pdf", "doc", "docx", "odt", "rtf", "txt", "md", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "epub")
-private val filters = listOf("All", "Received", "Sent", "Photos", "Videos", "Documents", "Folders", "Text", "Failed")
+private val filters = listOf("All", "Received", "Sent", "Photos", "Videos", "Documents", "Folders", "Failed")
 
 @Composable
-private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) -> Unit) {
+private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) -> Unit, goHome: () -> Unit) {
     val tick = rememberTick()
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("lanshare", android.content.Context.MODE_PRIVATE) }
+    var grid by remember { mutableStateOf(prefs.getBoolean("files_grid", false)) }
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf("All") }
     var clearing by remember { mutableStateOf(false) }
@@ -546,19 +569,28 @@ private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) 
             "Videos" -> t.text == null && iconFor(t.name) == R.drawable.ic_video
             "Documents" -> t.text == null && t.name.substringAfterLast('.', "").lowercase() in documents
             "Folders" -> t.text == null && '/' in t.name
-            "Text" -> t.text != null
             "Failed" -> t.status == Transfer.Status.FAILED
             else -> true
-        } && words.all { t.name.contains(it, ignoreCase = true) || t.other.contains(it, ignoreCase = true) || t.text?.contains(it, ignoreCase = true) == true }
+        } && t.text == null && words.all { t.name.contains(it, ignoreCase = true) || t.other.contains(it, ignoreCase = true) || t.text?.contains(it, ignoreCase = true) == true }
     }
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
+            HomeButton(goHome)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                PageTitle("History", Modifier.weight(1f))
+                PageTitle("Files", Modifier.weight(1f))
                 if (share.transfers.any { !it.active }) TextButton(onClick = { clearing = true }) { Text("Clear history") }
             }
+            SingleChoiceSegmentedButtonRow(Modifier.padding(top = 6.dp)) {
+                listOf(false to "List", true to "Grid").forEachIndexed { i, (g, label) ->
+                    SegmentedButton(
+                        selected = grid == g, onClick = { grid = g; prefs.edit().putBoolean("files_grid", g).apply() },
+                        shape = SegmentedButtonDefaults.itemShape(i, 2),
+                        icon = { Icon(painterResource(if (g) R.drawable.ic_grid else R.drawable.ic_list), null, Modifier.size(18.dp)) },
+                    ) { Text(label) }
+                }
+            }
         }
-        if (share.transfers.isEmpty()) {
+        if (share.transfers.none { it.text == null }) {
             item { Empty(R.drawable.ic_history, "Nothing here yet", "Files you send and receive will show up here.") }
             return@LazyColumn
         }
@@ -584,7 +616,13 @@ private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) 
         }
         found.groupBy { dayText(it.startedAt) }.forEach { (day, list) ->
             item(key = "day $day") { SectionTitle(day, Modifier.padding(top = 6.dp)) }
-            items(list, key = { it.key }) { TransferCard(it, tick, showDate = false, onOpen = open) }
+            if (grid) items(list.chunked(3), key = { "g " + it.first().key }) { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { t -> GridTile(t, Modifier.weight(1f), open) }
+                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+            else items(list, key = { it.key }) { TransferCard(it, tick, showDate = false, onOpen = open) }
         }
     }
 }
@@ -620,17 +658,17 @@ private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, 
 
 /** A small picture for photos and videos, otherwise an icon for the kind of file. */
 @Composable
-private fun Thumbnail(t: Transfer) {
+private fun Thumbnail(t: Transfer, modifier: Modifier = Modifier.size(48.dp), px: Int = 160) {
     val context = LocalContext.current
     val icon = if (t.text != null) R.drawable.ic_text else iconFor(t.name)
     val picture = t.status == Transfer.Status.DONE && t.uri != null && (icon == R.drawable.ic_image || icon == R.drawable.ic_video)
     val bitmap by produceState<ImageBitmap?>(null, t.uri, picture) {
         value = if (!picture) null else withContext(Dispatchers.IO) {
-            runCatching { context.contentResolver.loadThumbnail(Uri.parse(t.uri), Size(160, 160), null).asImageBitmap() }.getOrNull()
+            runCatching { context.contentResolver.loadThumbnail(Uri.parse(t.uri), Size(px, px), null).asImageBitmap() }.getOrNull()
         }
     }
     Box(
-        Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primaryContainer),
+        modifier.clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primaryContainer),
         contentAlignment = Alignment.Center,
     ) {
         val b = bitmap
@@ -639,9 +677,37 @@ private fun Thumbnail(t: Transfer) {
     }
 }
 
+/** Files in Grid view: a big picture for photos and videos, an icon for other files. */
+@Composable
+private fun GridTile(t: Transfer, modifier: Modifier, onOpen: (Transfer) -> Unit) {
+    val canOpen = t.status == Transfer.Status.DONE && t.uri != null
+    Column(modifier.clip(RoundedCornerShape(12.dp)).clickable(enabled = canOpen, onClickLabel = "Open") { onOpen(t) }) {
+        Box {
+            Thumbnail(t, Modifier.fillMaxWidth().aspectRatio(1f), px = 400)
+            if (iconFor(t.name) == R.drawable.ic_video && t.status == Transfer.Status.DONE)
+                Icon(painterResource(R.drawable.ic_video), null, Modifier.align(Alignment.BottomStart).padding(6.dp).size(18.dp), tint = Color.White)
+            if (t.status == Transfer.Status.FAILED)
+                Text("Failed", Modifier.align(Alignment.TopStart).padding(6.dp).background(MaterialTheme.colorScheme.error, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.onError, style = MaterialTheme.typography.labelSmall)
+        }
+        Text(t.name.substringAfterLast('/'), Modifier.padding(top = 4.dp, start = 2.dp, end = 2.dp), style = MaterialTheme.typography.labelMedium,
+            maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+        Text((if (t.incoming) "from " else "to ") + t.other, Modifier.padding(horizontal = 2.dp), style = MaterialTheme.typography.labelSmall,
+            color = muted(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** Back to the Home tab, at the top of the other tabs. */
+@Composable
+private fun HomeButton(goHome: () -> Unit) = TextButton(onClick = goHome, contentPadding = PaddingValues(start = 4.dp, end = 12.dp)) {
+    Icon(painterResource(R.drawable.ic_home), null, Modifier.size(18.dp))
+    Spacer(Modifier.width(6.dp))
+    Text("Home")
+}
+
 // ---------------------------------------------------------------------- Settings
 @Composable
-private fun SettingsScreen(share: LanShare, modifier: Modifier, allowBrowse: (Boolean) -> Unit) {
+private fun SettingsScreen(share: LanShare, modifier: Modifier, allowBrowse: (Boolean) -> Unit, goHome: () -> Unit) {
     val context = LocalContext.current
     var renaming by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<Trusted?>(null) }
@@ -656,7 +722,7 @@ private fun SettingsScreen(share: LanShare, modifier: Modifier, allowBrowse: (Bo
     }
     if (renaming) TextDialog("Name of this phone", "Leave empty to use the phone's own name", share.name, "Save", onClose = { renaming = false }) { share.rename(it) }
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        item { PageTitle("Settings") }
+        item { HomeButton(goHome); PageTitle("Settings") }
         item {
             Group("This phone") {
                 Row(Modifier.fillMaxWidth().clickable { renaming = true }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
