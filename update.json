@@ -1,11 +1,11 @@
 {
-  "version": "1.6.2",
-  "notes": "Share page: your recent messages and files, one click away.",
+  "version": "1.6.3",
+  "notes": "Share page: recent messages and files show the last 3, with Show all and Show less.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "9b8ef8befd28d2759c552867254faa205962e805e9c11dfd855f79710716941f",
-      "size": 156945
+      "sha256": "28dfd719428cf0f583294543b391d51018943f5b56870a14167793d8b82190ad",
+      "size": 158007
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",

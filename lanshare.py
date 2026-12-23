@@ -31,7 +31,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.6.2"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.6.3"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -1812,7 +1812,9 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,va
 .col{display:flex;flex-direction:column;gap:18px;min-width:0}
 .rrow{display:flex;align-items:center;gap:12px;padding:7px 8px;margin:0 -8px;border-radius:10px;cursor:pointer}
 .rrow:hover{background:var(--line2)}.rrow .ft{width:34px;height:34px;font-size:9.5px}
-.rrow .hmain b{font-weight:600}.rrow .hact{opacity:0}.rrow:hover .hact{opacity:1}
+.rrow .hmain b{font-weight:600}
+.reclist.open{max-height:420px;overflow:auto;margin-right:-10px;padding-right:10px}
+.x.more{margin-top:6px;width:100%;color:var(--acc);font-weight:600}.rrow .hact{opacity:0}.rrow:hover .hact{opacity:1}
 /* ---- messages */
 #v-messages{padding:0;overflow:hidden}#v-messages.on{display:flex}
 .convs{width:280px;flex:none;border-right:1px solid var(--line);background:var(--panel);overflow:auto;padding:12px 10px}
@@ -1940,8 +1942,8 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
     <details><summary>Not showing up? Add by IP address</summary>
      <div class="row" style="margin-top:10px;flex-wrap:nowrap"><input id="ip" placeholder="192.168.1.23 or IP:port" style="flex:1" onkeydown="if(event.key==='Enter')addPeer()"><button onclick="addPeer()">Add</button></div></details>
    </div>
-   <div class="card"><h2>Recent messages<span class="sp"></span><button class="bbtn" onclick="go('messages')" style="text-transform:none;letter-spacing:0">All messages</button></h2><div id="recmsgs"></div></div>
-   <div class="card"><h2>Recent files<span class="sp"></span><button class="bbtn" onclick="go('history')" style="text-transform:none;letter-spacing:0">All files</button></h2><div id="recfiles"></div></div>
+   <div class="card"><h2>Recent messages<span class="sp"></span><button class="bbtn" onclick="go('messages')" style="text-transform:none;letter-spacing:0">Open Messages</button></h2><div id="recmsgs" class="reclist"></div><button class="x more" id="recmsgs-more" onclick="toggleRecent('msgs')"></button></div>
+   <div class="card"><h2>Recent files<span class="sp"></span><button class="bbtn" onclick="go('history')" style="text-transform:none;letter-spacing:0">Open History</button></h2><div id="recfiles" class="reclist"></div><button class="x more" id="recfiles-more" onclick="toggleRecent('files')"></button></div>
    </div>
    <div class="card"><h2>Send</h2>
     <div id="drop"><div class="drop-ic"><svg class="i" style="width:24px;height:24px"><use href="#i-up"/></svg></div><b>Drop files or folders here</b><span class="muted">or click to choose files · paste with Ctrl+V</span><div class="muted" id="target" style="margin-top:8px;font-weight:500"></div></div>
@@ -2071,11 +2073,15 @@ function renderPeers(){const w=qWords(),list=peers.filter(p=>matches(p.name+' '+
  setH('peers',list.map(p=>`<div class="peer ${p.id===sel?'sel':''}" onclick="choose('${p.id}')"><div class="avatar">${devIcon(p.device)}</div><div class="pinfo"><b>${hl(p.name,w)}</b><span>${p.device==='phone'?'Phone':p.device==='laptop'?'Laptop':'Device'} · ${hl(p.ip,w)}</span></div>${p.device==='phone'?`<button class="bbtn" onclick="event.stopPropagation();openBrowser('${p.id}')">Browse</button>`:''}<span class="online" title="Online"></span></div>`).join(''))}
 function render(){renderPeers();renderHistory();renderMessages();renderRecent()}
 // ---- Share page: the latest messages and files, one click away
+// Three of each; "Show all" lists everything (scrolls), "Show less" goes back to three.
+const recOpen={msgs:localStorage.getItem('rec-msgs')==='1',files:localStorage.getItem('rec-files')==='1'};
+function toggleRecent(k){recOpen[k]=!recOpen[k];localStorage.setItem('rec-'+k,recOpen[k]?'1':'0');renderRecent()}
+function moreBtn(id,open,total){const b=$(id);b.style.display=total>3?'':'none';b.textContent=open?'Show less':'Show all '+total}
 function renderRecent(){
- const rm=msgs.slice(-5).reverse();
+ const allM=msgs.slice().reverse(),rm=recOpen.msgs?allM:allM.slice(0,3);moreBtn('recmsgs-more',recOpen.msgs,allM.length);$('recmsgs').classList.toggle('open',recOpen.msgs);
  setH('recmsgs',rm.length?rm.map(m=>`<div class="rrow" data-k="${esc(keyOf(m))}" onclick="openChat(this.dataset.k)">${ftile({text:''})}<div class="hmain"><b>${esc(m.other)}</b><span style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${m.dir==='out'?'You: ':''}${esc(m.text.slice(0,120))}</span></div><span class="muted" style="font-size:12px">${when(m.time)}</span><div class="hact"><button class="bbtn" data-id="${m.id}" onclick="event.stopPropagation();copyMsg(this.dataset.id,this)">Copy</button></div></div>`).join('')
   :'<div class="muted" style="padding:4px 0">No messages yet. Open Messages to write to a device.</div>');
- const rf=hist.filter(r=>r.text==null).slice(0,6);
+ const allF=hist.filter(r=>r.text==null),rf=recOpen.files?allF:allF.slice(0,3);moreBtn('recfiles-more',recOpen.files,allF.length);$('recfiles').classList.toggle('open',recOpen.files);
  setH('recfiles',rf.length?rf.map(r=>`<div class="rrow" ${r.can_open?`onclick="openItem('${r.id}','open')"`:r.can_show?`onclick="openItem('${r.id}','show')"`:''} title="${esc(r.name)}">${ftile(r)}<div class="hmain"><b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${esc(r.name)}</b><span>${r.dir==='in'?'from':'to'} ${esc(r.other)} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)}</span></div><span class="muted" style="font-size:12px">${when(r.time)}</span><div class="hact">${r.can_show&&!r.folder?`<button class="bbtn" onclick="event.stopPropagation();openItem('${r.id}','show')">Show in folder</button>`:''}</div></div>`).join('')
   :'<div class="muted" style="padding:4px 0">No files yet. Files you send and receive show up here.</div>')}
 async function setWin(k,on){const r=await post('/api/windows?'+k+'='+(on?1:0));if(!r.ok)toast((await r.json()).error,true);else toast(on?'Turned on.':'Turned off.');refresh()}
