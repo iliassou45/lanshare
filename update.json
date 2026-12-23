@@ -1,11 +1,11 @@
 {
-  "version": "1.6.1",
-  "notes": "Copy button on messages stays visible. Update now works again when a newer version came out since the last check.",
+  "version": "1.6.2",
+  "notes": "Share page: your recent messages and files, one click away.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "37d327eb34b57ec7bf7715e73c4d64a4e7eaa996a922660bbbf8282394cc2866",
-      "size": 154497
+      "sha256": "9b8ef8befd28d2759c552867254faa205962e805e9c11dfd855f79710716941f",
+      "size": 156945
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",
