@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import mimetypes
 import os
 import platform
 import shutil
@@ -31,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.6.4"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.7.0"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -338,6 +339,10 @@ RUNNABLE = {".exe", ".msi", ".bat", ".cmd", ".com", ".scr", ".ps1", ".vbs", ".vb
             ".lnk", ".reg", ".pif", ".cpl", ".jar", ".py", ".pyw", ".msc", ".url", ".appref-ms", ".msix", ".appx"}
 
 
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif"}   # what the page can show
+VIDEO_EXT = {".mp4", ".webm", ".m4v", ".mov", ".ogv"}
+
+
 def add_history(direction, name, size, other, path=None, folder=None, folder_path=None, batch="", text=None, peer=""):
     entry = {"id": uuid.uuid4().hex[:12], "dir": direction, "name": name, "size": size, "other": other,
              "time": time.time(), "path": path, "folder": folder, "folder_path": folder_path, "batch": batch}
@@ -350,6 +355,32 @@ def add_history(direction, name, size, other, path=None, folder=None, folder_pat
         if direction == "in" and text is None:
             ARRIVED.append(entry)
     HISTORY_DIRTY.set()
+    if direction == "in":
+        flash_window()
+
+
+def flash_window():
+    """Make LanShare's taskbar button blink orange until its window is looked at (Windows only)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+
+        class FLASHWINFO(ctypes.Structure):
+            _fields_ = [("cbSize", w.UINT), ("hwnd", w.HWND), ("dwFlags", w.DWORD), ("uCount", w.UINT),
+                        ("dwTimeout", w.DWORD)]
+        user = ctypes.WinDLL("user32")
+        user.FindWindowW.argtypes, user.FindWindowW.restype = [w.LPCWSTR, w.LPCWSTR], w.HWND
+        user.GetForegroundWindow.restype = w.HWND
+        user.FlashWindowEx.argtypes = [ctypes.POINTER(FLASHWINFO)]
+        hwnd = user.FindWindowW("Chrome_WidgetWin_1", "LanShare")
+        if not hwnd or hwnd == user.GetForegroundWindow():
+            return
+        info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x2 | 0xC, 0, 0)   # FLASHW_TRAY | FLASHW_TIMERNOFG
+        user.FlashWindowEx(ctypes.byref(info))
+    except Exception as e:
+        print(f"  ! flash: {e!r}")
 
 
 def load_history():
@@ -535,9 +566,11 @@ def probe_manual(ip, port):
 
 def live_peers():
     now = time.time()
+    trusted = trusted_devices()
     with LOCK:
         return [{"id": k, "name": v["name"], "ip": v["ip"], "port": v["port"],
-                 "device": v.get("device", "unknown")}
+                 "device": v.get("device", "unknown"),
+                 "trusted": "id:" + k in trusted or f"name:{v['name']}@{v['ip']}" in trusted}
                 for k, v in PEERS.items() if now - v["last"] < PEER_TIMEOUT]
 
 
@@ -604,6 +637,9 @@ def group_history(entries, limit):
         if isinstance(r.get("text"), str):
             row["text"] = r["text"]
             row["peer"] = r.get("peer") or ""
+        elif not r["folder"] and r["path"]:
+            ext = os.path.splitext(r["name"])[1].lower()
+            row["media"] = "image" if ext in IMAGE_EXT else "video" if ext in VIDEO_EXT else ""
         out.append(row)
         if key:
             seen[key] = row
@@ -919,6 +955,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(body)
         if path.startswith("/api/browse"):         # look at a phone's photos/videos/files (phone must allow it)
             return self.browse_proxy(path, dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query)))
+        if path == "/api/file":                    # a photo or video from History, for the Files grid
+            return self.serve_history_file(self.query())
         if path == "/api/messages":                # every conversation: texts sent and received, oldest first
             with LOCK:
                 msgs = [{"id": r["id"], "dir": r["dir"], "other": r["other"], "peer": r.get("peer") or "",
@@ -1510,6 +1548,54 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=tell, daemon=True).start()
         self.send_json({"ok": True})
 
+    def serve_history_file(self, q):
+        """Only files listed in History, only photos and videos, with Range so videos can seek."""
+        with LOCK:
+            r = next((r for r in HISTORY if r["id"] == q.get("id")), None)
+        path = r and not r["folder"] and r["path"]
+        ext = os.path.splitext(path or "")[1].lower()
+        if not path or ext not in IMAGE_EXT | VIDEO_EXT or not os.path.isfile(path):
+            return self.send_json({"error": "not found"}, 404)
+        size = os.path.getsize(path)
+        start, end = 0, size - 1
+        rng = self.headers.get("Range", "")
+        if rng.startswith("bytes="):
+            a, _, b = rng[6:].split(",")[0].partition("-")
+            try:
+                if a:
+                    start, end = int(a), (int(b) if b else size - 1)
+                elif b:
+                    start = max(size - int(b), 0)
+            except ValueError:
+                pass
+            end = min(end, size - 1)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(path)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.end_headers()
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(CHUNK, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (OSError, ConnectionError):
+            self.close_connection = True
+
     def open_history(self, q):
         """Open or show something from the history list (only what is in the list, by its id)."""
         with LOCK:
@@ -1810,6 +1896,21 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,va
 .textview{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0 2px;font-size:14px;user-select:text}
 .ft.text{--c:#0d9488}
 .col{display:flex;flex-direction:column;gap:18px;min-width:0}
+.rthumb{width:40px;height:40px;border-radius:10px;overflow:hidden;flex:none;background:var(--line2);position:relative}
+.rrow .rthumb{width:34px;height:34px}
+.rthumb img,.rthumb video,.gimg img,.gimg video{width:100%;height:100%;object-fit:cover;display:block}
+.rthumb .play{position:absolute;inset:0;display:grid;place-items:center;color:#fff;font-size:12px;text-shadow:0 1px 4px rgba(0,0,0,.7)}
+.fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:14px;margin:4px 0 10px}
+.gtile{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel);display:flex;flex-direction:column}
+.gth{aspect-ratio:4/3;background:var(--line2);cursor:pointer;position:relative;display:grid;place-items:center}
+.gimg{position:absolute;inset:0}.gimg .play{position:absolute;inset:0;display:grid;place-items:center;color:#fff;font-size:30px;text-shadow:0 1px 6px rgba(0,0,0,.6)}
+.gicon .ft{width:64px;height:64px;font-size:14px;border-radius:14px}.gicon .ft svg{width:28px!important;height:28px!important}
+.gmeta{padding:8px 10px 10px;min-width:0}.gmeta b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gmeta span{font-size:12px;color:var(--mute);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gact{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+.seg button{display:inline-flex;gap:6px}
+.avatar{position:relative}.shield{position:absolute;right:-5px;bottom:-5px;width:19px;height:19px;border-radius:50%;background:var(--ok);color:#fff;display:grid;place-items:center;border:2px solid var(--panel)}
+.shield svg{width:11px;height:11px;stroke-width:2.4}
 .rrow{display:flex;align-items:center;gap:12px;padding:7px 8px;margin:0 -8px;border-radius:10px;cursor:pointer}
 .rrow:hover{background:var(--line2)}.rrow .ft{width:34px;height:34px;font-size:9.5px}
 .rrow .hmain b{font-weight:600}
@@ -1905,6 +2006,11 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
 <symbol id="i-radar" viewBox="0 0 24 24"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16.1a5 5 0 0 1 7 0"/><path d="M1.4 9a16 16 0 0 1 21.2 0"/><circle cx="12" cy="20" r="1"/></symbol>
 <symbol id="i-in" viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></symbol>
 <symbol id="i-out" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+<symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2z"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></symbol>
+<symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+<symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
 <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></symbol>
 <symbol id="i-text" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></symbol>
 <symbol id="i-power" viewBox="0 0 24 24"><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><path d="M12 2v10"/></symbol>
@@ -1912,9 +2018,9 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
 <aside id="side">
  <div class="brand"><img src="/favicon.ico" alt=""><span>LanShare</span></div>
  <nav>
-  <a data-v="share" class="on" onclick="go('share')"><svg class="i"><use href="#i-send"/></svg><span class="lbl">Share</span><span class="badge" id="b-share" style="display:none"></span></a>
+  <a data-v="share" class="on" onclick="go('share')"><svg class="i"><use href="#i-home"/></svg><span class="lbl">Home</span><span class="badge" id="b-share" style="display:none"></span></a>
   <a data-v="messages" onclick="go('messages')"><svg class="i"><use href="#i-text"/></svg><span class="lbl">Messages</span><span class="badge" id="b-messages" style="display:none"></span></a>
-  <a data-v="history" onclick="go('history')"><svg class="i"><use href="#i-hist"/></svg><span class="lbl">History</span><span class="badge" id="b-history" style="display:none"></span></a>
+  <a data-v="history" onclick="go('history')"><svg class="i"><use href="#i-folder"/></svg><span class="lbl">Files</span><span class="badge" id="b-history" style="display:none"></span></a>
   <a data-v="settings" onclick="go('settings')"><svg class="i"><use href="#i-set"/></svg><span class="lbl">Settings</span><span class="badge dot" id="b-settings" style="display:none"></span></a>
  </nav>
  <div class="side-foot">
@@ -1924,7 +2030,7 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
  </div>
 </aside>
 <div id="main">
- <header class="top"><h1 id="vtitle">Share</h1>
+ <header class="top"><button id="homebtn" onclick="go('share')" title="Back to Home" style="display:none;height:38px;border-radius:10px"><svg class="i"><use href="#i-back"/></svg>Home</button><h1 id="vtitle">Home</h1>
   <div class="search" id="searchbox"><svg class="i"><use href="#i-search"/></svg><input id="q" placeholder="Search devices" autocomplete="off" spellcheck="false"><kbd>Ctrl K</kbd></div>
   <button id="topupd" onclick="topUpdate()" title="Check for updates" style="height:38px;border-radius:10px"><svg class="i"><use href="#i-refresh"/></svg><span>Check for updates</span></button>
   <button class="icon-btn" id="themebtn" onclick="cycleTheme()" title="Theme"><svg class="i"><use href="#i-moon"/></svg></button>
@@ -1944,8 +2050,8 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
     <details><summary>Not showing up? Add by IP address</summary>
      <div class="row" style="margin-top:10px;flex-wrap:nowrap"><input id="ip" placeholder="192.168.1.23 or IP:port" style="flex:1" onkeydown="if(event.key==='Enter')addPeer()"><button onclick="addPeer()">Add</button></div></details>
    </div>
-   <div class="card"><h2>Recent messages<span class="sp"></span><button class="bbtn" onclick="go('messages')" style="text-transform:none;letter-spacing:0">Open Messages</button></h2><div id="recmsgs" class="reclist"></div><button class="x more" id="recmsgs-more" onclick="toggleRecent('msgs')"></button></div>
-   <div class="card"><h2>Recent files<span class="sp"></span><button class="bbtn" onclick="go('history')" style="text-transform:none;letter-spacing:0">Open History</button></h2><div id="recfiles" class="reclist"></div><button class="x more" id="recfiles-more" onclick="toggleRecent('files')"></button></div>
+   <div class="card"><h2>Latest message<span class="sp"></span><button class="bbtn" onclick="go('messages')" style="text-transform:none;letter-spacing:0">Open Messages</button></h2><div id="recmsgs"></div></div>
+   <div class="card"><h2>Latest file<span class="sp"></span><button class="bbtn" onclick="go('history')" style="text-transform:none;letter-spacing:0">Open Files</button></h2><div id="recfiles"></div></div>
    </div>
    <div class="card"><h2>Send</h2>
     <div id="drop"><div class="drop-ic"><svg class="i" style="width:24px;height:24px"><use href="#i-up"/></svg></div><b>Drop files or folders here</b><span class="muted">or click to choose files · paste with Ctrl+V</span><div class="muted" id="target" style="margin-top:8px;font-weight:500"></div></div>
@@ -1970,6 +2076,7 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
  <section class="view" id="v-history"><div class="wrap"><div class="card">
   <div class="row" style="justify-content:space-between;margin-bottom:6px">
    <div class="chips" id="chips"></div>
+   <div class="seg" id="fview"><button data-f="list" onclick="setFView('list')" title="List"><svg class="i" style="width:16px;height:16px"><use href="#i-list"/></svg>List</button><button data-f="grid" onclick="setFView('grid')" title="Grid"><svg class="i" style="width:16px;height:16px"><use href="#i-grid"/></svg>Grid</button></div>
    <div class="row"><button class="bbtn" onclick="post('/api/open-folder')"><svg class="i" style="width:15px;height:15px"><use href="#i-folder"/></svg>Open received folder</button><button class="bbtn" id="hclear" onclick="clearHistory()">Clear history</button></div>
   </div>
   <div id="received"></div>
@@ -2030,10 +2137,10 @@ function dialog(title,text,ok,danger){return new Promise(res=>{$('dlgt').textCon
  if(danger){b.style.background='var(--bad)';b.style.borderColor='var(--bad)';b.style.color='#fff'}else{b.style.background=b.style.borderColor=b.style.color=''}
  const done=v=>{$('dlg').classList.remove('on');res(v)};b.onclick=()=>done(true);$('dlgno').onclick=()=>done(false);$('dlg').onclick=e=>{if(e.target.id==='dlg')done(false)};$('dlg').classList.add('on');b.focus()})}
 // ---- navigation, search, theme
-const TITLES={share:'Share',messages:'Messages',history:'History',settings:'Settings'},HOLD={share:'Search devices',messages:'Search messages',history:'Search files and devices'};
+const TITLES={share:'Home',messages:'Messages',history:'Files',settings:'Settings'},HOLD={share:'Search devices',messages:'Search messages',history:'Search files and devices'};
 function go(v){view=v;for(const a of document.querySelectorAll('nav a'))a.classList.toggle('on',a.dataset.v===v);
  for(const s of document.querySelectorAll('.view'))s.classList.toggle('on',s.id==='v-'+v);$('vtitle').textContent=TITLES[v];
- $('searchbox').style.visibility=v==='settings'?'hidden':'';$('q').placeholder=HOLD[v]||'';history.replaceState(null,'','#'+v);
+ $('searchbox').style.visibility=v==='settings'?'hidden':'';$('homebtn').style.display=v==='share'?'none':'';$('q').placeholder=HOLD[v]||'';history.replaceState(null,'','#'+v);
  if(v==='history'){localStorage.setItem('seen',String(Date.now()/1000));$('b-history').style.display='none'}render();if(v==='messages'){loadMessages();scrollChat(true)}}
 $('q').oninput=()=>render();
 document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='f')){e.preventDefault();if(view==='settings')go('share');$('q').focus();$('q').select()}
@@ -2053,7 +2160,7 @@ const EXT={photo:'jpg jpeg png gif webp heic heif bmp tif tiff svg raw',video:'m
 function kindOf(r){if(r.text!=null)return 'text';if(r.folder)return 'folder';const e=(r.name.split('.').pop()||'').toLowerCase();for(const k in EXT)if(EXT[k].split(' ').includes(e))return k;return 'other'}
 function ftile(r){if(r.text!=null)return '<div class="ft text"><svg class="i" style="width:20px;height:20px"><use href="#i-text"/></svg></div>';const k=kindOf(r),e=r.folder?'':(r.name.includes('.')?r.name.split('.').pop().slice(0,4).toUpperCase():'FILE');
  return `<div class="ft ${k}">${r.folder?'<svg class="i" style="width:20px;height:20px"><use href="#i-folder"/></svg>':esc(e)}</div>`}
-const CHIPS=[['all','All'],['in','Received'],['out','Sent'],['folder','Folders'],['photo','Photos'],['video','Videos'],['doc','Documents'],['text','Text']];
+const CHIPS=[['all','All'],['in','Received'],['out','Sent'],['folder','Folders'],['photo','Photos'],['video','Videos'],['doc','Documents']];
 function setFilter(f){hfilter=f;render()}
 function dayOf(t){const d=new Date(t*1000),n=new Date(),y=new Date(n-864e5);if(d.toDateString()===n.toDateString())return 'Today';if(d.toDateString()===y.toDateString())return 'Yesterday';
  return d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',...(d.getFullYear()===n.getFullYear()?{}:{year:'numeric'})})}
@@ -2061,31 +2168,50 @@ function histRow(r,w){const b=(how,t)=>`<button class="bbtn" onclick="openItem('
  if(r.text!=null){const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
   return `<div class="hrow">${ftile(r)}<div class="hmain" style="cursor:pointer" onclick="viewText('${r.id}')"><b title="${esc(r.text.slice(0,400))}">${hl(r.name,w)}</b><span>${dir} · ${isLink(r.text)?'link':'text'} · ${when(r.time)}</span></div><div class="hact"><button class="bbtn" onclick="viewText('${r.id}')">View</button><button class="bbtn" onclick="copyHist('${r.id}')">Copy</button></div></div>`}
  const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
- return `<div class="hrow">${ftile(r)}<div class="hmain"><b title="${esc(r.name)}">${hl(r.name,w)}</b><span>${dir} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} · ${when(r.time)}</span></div><div class="hact">${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div></div>`}
+ return `<div class="hrow">${r.media?thumb(r,'rthumb'):ftile(r)}<div class="hmain"><b title="${esc(r.name)}">${hl(r.name,w)}</b><span>${dir} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} · ${when(r.time)}</span></div><div class="hact">${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div></div>`}
+// Files page: a list, or a grid with big pictures for photos and videos
+let fview=localStorage.getItem('fview')||'list';
+function setFView(v){fview=v;localStorage.setItem('fview',v);renderHistory()}
+function thumb(r,cls){const u='/api/file?id='+r.id;
+ if(r.media==='image')return `<div class="${cls}"><img loading="lazy" alt="" src="${u}" onerror="this.remove()"></div>`;
+ if(r.media==='video')return `<div class="${cls}"><video preload="metadata" muted src="${u}#t=0.5"></video><span class="play">▶</span></div>`;
+ return ftile(r)}
+function gridTile(r,w){const act=r.can_open?`openItem('${r.id}','open')`:r.can_show?`openItem('${r.id}','show')`:'';
+ return `<div class="gtile" title="${esc(r.name)}"><div class="gth" ${act?`onclick="${act}"`:''}>${r.media?thumb(r,'gimg'):`<div class="gicon">${ftile(r)}</div>`}</div>
+  <div class="gmeta"><b>${hl(r.name,w)}</b><span>${r.dir==='in'?'from':'to'} ${hl(r.other,w)} · ${r.folder?r.count+' files · ':''}${fmt(r.size)}</span>
+  <div class="gact">${r.can_open?`<button class="bbtn" onclick="openItem('${r.id}','open')">Open</button>`:''}${r.can_show&&!r.folder?`<button class="bbtn" onclick="openItem('${r.id}','show')">Show in folder</button>`:''}</div></div></div>`}
 function renderHistory(){const w=qWords();
+ for(const b of document.querySelectorAll('#fview button'))b.classList.toggle('on',b.dataset.f===fview);
  setH('chips',CHIPS.map(([k,l])=>`<button class="chip bbtn ${hfilter===k?'on':''}" onclick="setFilter('${k}')">${l}</button>`).join(''));
- const list=hist.filter(r=>(hfilter==='all'||(hfilter==='in'||hfilter==='out'?r.dir===hfilter:kindOf(r)===hfilter))&&matches(r.name+' '+r.other+' '+(r.text||''),w));
- let out='',day=null;for(const r of list){const d=dayOf(r.time);if(d!==day){day=d;out+=`<div class="hday">${d}</div>`}out+=histRow(r,w)}
+ const list=hist.filter(r=>r.text==null&&(hfilter==='all'||(hfilter==='in'||hfilter==='out'?r.dir===hfilter:kindOf(r)===hfilter))&&matches(r.name+' '+r.other+' '+(r.text||''),w));
+ let out='',day=null;for(const r of list){const d=dayOf(r.time);if(d!==day){if(fview==='grid'&&day)out+='</div>';day=d;out+=`<div class="hday">${d}</div>`+(fview==='grid'?'<div class="fgrid">':'')}out+=fview==='grid'?gridTile(r,w):histRow(r,w)}
+ if(fview==='grid'&&day)out+='</div>';
  setH('received',out||(hist.length?`<div class="empty"><div class="ic"><svg class="i"><use href="#i-search"/></svg></div>Nothing matches${w.length?' “'+esc($('q').value.trim())+'”':''}.</div>`
   :`<div class="empty"><div class="ic"><svg class="i"><use href="#i-hist"/></svg></div><b style="color:var(--ink)">No transfers yet</b><div class="muted">Files you send and receive will show up here.</div></div>`));
  $('hclear').style.display=hist.length?'':'none'}
 function renderPeers(){const w=qWords(),list=peers.filter(p=>matches(p.name+' '+p.ip+' '+p.device,w));
  $('nopeers').style.display=peers.length?'none':'';$('nomatch').style.display=peers.length&&!list.length?'':'none';
  $('pcount').textContent=peers.length?peers.length+' online':'';
- setH('peers',list.map(p=>`<div class="peer ${p.id===sel?'sel':''}" onclick="choose('${p.id}')"><div class="avatar">${devIcon(p.device)}</div><div class="pinfo"><b>${hl(p.name,w)}</b><span>${p.device==='phone'?'Phone':p.device==='laptop'?'Laptop':'Device'} · ${hl(p.ip,w)}</span></div>${p.device==='phone'?`<button class="bbtn" onclick="event.stopPropagation();openBrowser('${p.id}')">Browse</button>`:''}<span class="online" title="Online"></span></div>`).join(''))}
+ setH('peers',list.map(p=>`<div class="peer ${p.id===sel?'sel':''}" onclick="choose('${p.id}')"><div class="avatar">${devIcon(p.device)}${p.trusted?SHIELD:''}</div><div class="pinfo"><b>${hl(p.name,w)}</b><span>${p.device==='phone'?'Phone':p.device==='laptop'?'Laptop':'Device'} · ${hl(p.ip,w)}${p.trusted?' · trusted':''}</span></div>${p.device==='phone'?`<button class="bbtn" onclick="event.stopPropagation();openBrowser('${p.id}')">Browse</button>`:''}<span class="online" title="Online"></span></div>`).join(''))}
+const SHIELD='<span class="shield" title="Trusted: what it sends arrives without asking"><svg class="i"><use href="#i-shield"/></svg></span>';
+// Something new and LanShare not looked at: a red dot on its icon (taskbar and tab)
+let iconState=null;const baseIcon=new Image();baseIcon.src='/favicon.ico';
+function badgeIcon(){const n=(+$('b-messages').textContent||0)*($('b-messages').style.display!=='none')+(+$('b-history').textContent||0)*($('b-history').style.display!=='none');
+ const on=n>0&&!document.hasFocus();if(on===iconState||!baseIcon.complete)return;iconState=on;
+ const c=document.createElement('canvas');c.width=c.height=64;const g=c.getContext('2d');g.drawImage(baseIcon,0,0,64,64);
+ if(on){g.fillStyle='#ef4444';g.beginPath();g.arc(48,16,15,0,7);g.fill();g.strokeStyle='#fff';g.lineWidth=4;g.stroke()}
+ let l=document.querySelector('link[rel=icon]');l.href=c.toDataURL('image/png')}
+window.addEventListener('focus',()=>{iconState=null;badgeIcon()});
 function render(){renderPeers();renderHistory();renderMessages();renderRecent()}
 // ---- Share page: the latest messages and files, one click away
-// Three of each; "Show all" lists everything (scrolls), "Show less" goes back to three.
-const recOpen={msgs:localStorage.getItem('rec-msgs')==='1',files:localStorage.getItem('rec-files')==='1'};
-function toggleRecent(k){recOpen[k]=!recOpen[k];localStorage.setItem('rec-'+k,recOpen[k]?'1':'0');renderRecent()}
-function moreBtn(id,open,total){const b=$(id);b.style.display=total>3?'':'none';b.textContent=open?'Show less':'Show all '+total}
+// Home page: only the newest message and the newest file; their pages have the rest.
 function renderRecent(){
- const allM=msgs.slice().reverse(),rm=recOpen.msgs?allM:allM.slice(0,3);moreBtn('recmsgs-more',recOpen.msgs,allM.length);$('recmsgs').classList.toggle('open',recOpen.msgs);
+ const rm=msgs.slice(-1);
  setH('recmsgs',rm.length?rm.map(m=>`<div class="rrow" data-k="${esc(keyOf(m))}" onclick="openChat(this.dataset.k)">${ftile({text:''})}<div class="hmain"><b>${esc(m.other)}</b><span style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${m.dir==='out'?'You: ':''}${esc(m.text.slice(0,120))}</span></div><span class="muted" style="font-size:12px">${when(m.time)}</span><div class="hact"><button class="bbtn" data-id="${m.id}" onclick="event.stopPropagation();copyMsg(this.dataset.id,this)">Copy</button></div></div>`).join('')
   :'<div class="muted" style="padding:4px 0">No messages yet. Open Messages to write to a device.</div>');
- const allF=hist.filter(r=>r.text==null),rf=recOpen.files?allF:allF.slice(0,3);moreBtn('recfiles-more',recOpen.files,allF.length);$('recfiles').classList.toggle('open',recOpen.files);
- setH('recfiles',rf.length?rf.map(r=>`<div class="rrow" ${r.can_open?`onclick="openItem('${r.id}','open')"`:r.can_show?`onclick="openItem('${r.id}','show')"`:''} title="${esc(r.name)}">${ftile(r)}<div class="hmain"><b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${esc(r.name)}</b><span>${r.dir==='in'?'from':'to'} ${esc(r.other)} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)}</span></div><span class="muted" style="font-size:12px">${when(r.time)}</span><div class="hact">${r.can_show&&!r.folder?`<button class="bbtn" onclick="event.stopPropagation();openItem('${r.id}','show')">Show in folder</button>`:''}</div></div>`).join('')
-  :'<div class="muted" style="padding:4px 0">No files yet. Files you send and receive show up here.</div>')}
+ const rf=hist.filter(r=>r.text==null).slice(0,1);
+ setH('recfiles',rf.length?rf.map(r=>`<div class="rrow" ${r.can_open?`onclick="openItem('${r.id}','open')"`:r.can_show?`onclick="openItem('${r.id}','show')"`:''} title="${esc(r.name)}">${thumb(r,'rthumb')}<div class="hmain"><b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${esc(r.name)}</b><span>${r.dir==='in'?'from':'to'} ${esc(r.other)} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)}</span></div><span class="muted" style="font-size:12px">${when(r.time)}</span><div class="hact">${r.can_show&&!r.folder?`<button class="bbtn" onclick="event.stopPropagation();openItem('${r.id}','show')">Show in folder</button>`:''}</div></div>`).join('')
+  :'<div class="muted" style="padding:4px 0">No files yet. Files you send and receive show up here.</div>');badgeIcon()}
 async function setWin(k,on){const r=await post('/api/windows?'+k+'='+(on?1:0));if(!r.ok)toast((await r.json()).error,true);else toast(on?'Turned on.':'Turned off.');refresh()}
 async function setupAll(){const b=$('setupbtn');b.disabled=true;b.textContent='Turning on…';const r=await post('/api/windows?autostart=1&sendto=1');if(!r.ok)toast((await r.json()).error,true);else toast('LanShare now starts with Windows and is in the Send to menu.');b.disabled=false;b.textContent='Turn on both';refresh()}
 async function openItem(id,how){const r=await post('/api/history/open?id='+id+'&how='+how);if(!r.ok)toast((await r.json()).error,true)}
@@ -2262,7 +2388,7 @@ function renderMessages(){const convs=convList(),w=view==='messages'?qWords():[]
  if(view!=='messages')return;
  if(!chatKey||!convs.find(c=>c.key===chatKey))chatKey=(convs[0]||{}).key||null;
  const shownConvs=convs.filter(c=>!w.length||matches(c.name,w)||msgs.some(m=>keyOf(m)===c.key&&matches(m.text,w)));
- setH('convs',shownConvs.length?shownConvs.map(c=>`<div class="conv ${c.key===chatKey?'sel':''}" data-k="${esc(c.key)}" onclick="openChat(this.dataset.k)"><div class="avatar">${devIcon(c.online?c.online.device:'unknown')}${c.online?'<span class="online"></span>':''}</div><div class="pinfo"><b>${esc(c.name)}</b><span>${c.last?(c.last.dir==='out'?'You: ':'')+esc(c.last.text.slice(0,80)):c.online?'Online · say hello':'Offline'}</span></div>${c.unread&&c.key!==chatKey?`<span class="badge">${c.unread}</span>`:''}</div>`).join('')
+ setH('convs',shownConvs.length?shownConvs.map(c=>`<div class="conv ${c.key===chatKey?'sel':''}" data-k="${esc(c.key)}" onclick="openChat(this.dataset.k)"><div class="avatar">${devIcon(c.online?c.online.device:'unknown')}${c.online&&c.online.trusted?SHIELD:c.online?'<span class="online"></span>':''}</div><div class="pinfo"><b>${esc(c.name)}</b><span>${c.last?(c.last.dir==='out'?'You: ':'')+esc(c.last.text.slice(0,80)):c.online?'Online · say hello':'Offline'}</span></div>${c.unread&&c.key!==chatKey?`<span class="badge">${c.unread}</span>`:''}</div>`).join('')
   :`<div class="empty"><div class="ic"><svg class="i"><use href="#i-text"/></svg></div>${w.length?'No conversation matches.':'No devices yet. Open LanShare on another device on this Wi-Fi.'}</div>`);
  const c=convs.find(c=>c.key===chatKey);
  setH('chathead',c?`<div class="avatar" style="width:34px;height:34px">${devIcon(c.online?c.online.device:'unknown')}</div><div><b>${esc(c.name)}</b><div class="muted" style="font-size:12px">${c.online?'Online · '+esc(c.online.ip):'Offline. Messages send when it is back on this Wi-Fi with LanShare open.'}</div></div>`:'<span class="muted">Pick a device</span>');
