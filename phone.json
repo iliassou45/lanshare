@@ -1,8 +1,8 @@
 {
-  "versionCode": 10700,
-  "versionName": "1.7.0",
-  "notes": "Trust a device: its files arrive without asking. Optional: receive while another app is open.",
-  "url": "https://github.com/iliassou45/lanshare/releases/download/v1.7.0/LanShare.apk",
-  "sha256": "dd043cff59f040cd65009ea62d92580e10c71e1b9146b8b35d3532aa3052907c",
-  "size": 2385157
+  "versionCode": 10800,
+  "versionName": "1.8.0",
+  "notes": "Messages: chat with your laptops and phones, and send text and links. LanShare is now in the Share menu of your other apps.",
+  "url": "https://github.com/iliassou45/lanshare/releases/download/v1.8.0/LanShare.apk",
+  "sha256": "f4b131a7630a8e3b12036407e10731d44a3e913c5994dabf3fd286507431689b",
+  "size": 2490673
 }
