@@ -1,11 +1,11 @@
 {
-  "version": "1.5.2",
-  "notes": "Trusted devices now prove who they are, so nobody on the Wi-Fi can pretend to be one.",
+  "version": "1.6.0",
+  "notes": "Send text and links: type or paste them on the Share page. From a trusted device they go straight to the clipboard.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "b17b0498298ef47e03bdccf5fb397a936418b1027cd2ee4bccbaa6872ad31750",
-      "size": 130840
+      "sha256": "805b68fa32f5bdc4951322ddc8155b71bc3313c7afc2a6b22dc24a2f886bb4f1",
+      "size": 144097
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",

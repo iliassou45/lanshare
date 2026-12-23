@@ -28,6 +28,8 @@ Open LanShare on both devices, on the same Wi-Fi. After that, both the laptop an
 
 ## What it can do
 - Files and whole folders, with their subfolders.
+- **Text and links**: type or paste in "Text or a link" on the laptop, or tap **Text or link** on the phone. It arrives in a window with Copy (and Open link for web links). From a trusted device it is also put on the clipboard right away, ready to paste. Needs laptop 1.6.0 or phone 1.8.0 on both sides.
+- **Share from any phone app**: in Gallery, WhatsApp, Chrome and so on, tap Share, then LanShare, then the device.
 - If the Wi-Fi drops, it continues by itself where it stopped. **Cancel** stops a transfer, **Try again** restarts a failed one.
 - **History** of sent and received files, with Open and Show in folder. It is kept after a restart.
 - Windows: an icon next to the clock and a notification when files arrive. At the bottom of the page you can turn on **Start LanShare when Windows starts** and the right-click **Send to > LanShare** menu (on Windows 11 under "Show more options"). Both are plain shortcuts; nothing is written to the registry.
@@ -45,6 +47,7 @@ Open LanShare on both devices, on the same Wi-Fi. After that, both the laptop an
 - Discovery: every 2 s each laptop broadcasts a small UDP "hello" on port 41818; peers answer directly.
 - Transfer: the file is streamed over a plain TCP/HTTP connection straight to the other laptop's disk in 1 MB chunks. Speed is limited only by your Wi-Fi (on one machine it does ~175 MB/s).
 - The control page only answers this laptop (127.0.0.1); other devices can only push files. Uncheck "Accept files" to refuse incoming files. Meant for a trusted home network: there is no encryption or pairing yet.
+- Text: `POST /text?from=…&id=…` with `{"text": "…"}` (at most 100,000 characters). Older versions answer 404 (phone) or 403 (laptop), and the sender says to update.
 - Continuing: each file gets a random id (`tid`). After a break the sender asks `GET /partial?tid=…` how much arrived and uploads the rest with `offset=…`. An unfinished file is deleted after two days, or at once when the sender cancels (`POST /discard?tid=…`).
 
 ## Repository layout
@@ -56,7 +59,7 @@ Open LanShare on both devices, on the same Wi-Fi. After that, both the laptop an
 - `icon/`: app icon sources (SVG, PNG, ICO).
 
 ## The app
-Three pages in the sidebar: **Share** (devices, drop zone, transfers), **History** (grouped by day, with filters for received, sent, folders, photos, videos and documents) and **Settings** (name, accept files, save folder, theme, Windows options, trusted devices, updates, quit). Search with **Ctrl+K**. The theme follows Windows by default; the sun/moon button or Settings switches light and dark.
+Three pages in the sidebar: **Share** (devices, drop zone, transfers), **History** (grouped by day, with filters for received, sent, folders, photos, videos, documents and text) and **Settings** (name, accept files, save folder, theme, Windows options, trusted devices, updates, quit). Search with **Ctrl+K**. The theme follows Windows by default; the sun/moon button or Settings switches light and dark.
 
 ## Updates
 LanShare checks GitHub for a newer version a minute after it starts and every 6 hours, and the

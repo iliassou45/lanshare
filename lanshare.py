@@ -7,7 +7,7 @@ A browser tab opens. Devices find each other automatically (UDP broadcast),
 then files go straight from one laptop to the other over HTTP on your LAN.
 No internet, no accounts, no dependencies beyond Python 3.8+.
 
-Before files arrive, LanShare asks you to Accept or Decline them.
+Before files arrive, LanShare asks you to Accept or Decline them. Text and links can be sent too.
 Received files land in ~/Downloads/LanShare (change with --dir).
 """
 import argparse
@@ -31,7 +31,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.5.2"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.6.0"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -198,6 +198,58 @@ def send_key(peer_id):
 
 LAST_UI = [0.0]          # last time the browser page polled /api/state
 
+# ---- text and links (1.6.0): POST /text?from=&id= with {"text": "..."} and the same X-LanShare-Key as files.
+# Text is shown, never run or opened by itself. From a trusted device it also goes straight to the clipboard.
+# Older receivers don't know /text: a phone answers 404, a laptop 403 "forbidden".
+TEXT_MAX = 100_000       # characters
+TEXTS = []               # received texts the page hasn't shown yet: {id, from, text, time, copied}
+
+
+def text_title(text):
+    """First line, shortened: how a text shows up in History."""
+    line = next((l.strip() for l in text.splitlines() if l.strip()), "")
+    return (line[:80] + "…") if len(line) > 80 else (line or "(empty text)")
+
+
+def is_link(text):
+    t = text.strip()
+    return t.lower().startswith(("http://", "https://")) and not any(c.isspace() for c in t)
+
+
+def set_clipboard(text):
+    """Put text on the Windows clipboard. False if that is not possible (other systems, clipboard busy)."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes as w
+    user, kernel = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    user.OpenClipboard.argtypes, user.SetClipboardData.argtypes = [w.HWND], [w.UINT, w.HANDLE]
+    user.SetClipboardData.restype = w.HANDLE
+    kernel.GlobalAlloc.argtypes, kernel.GlobalAlloc.restype = [w.UINT, ctypes.c_size_t], w.HGLOBAL
+    kernel.GlobalLock.argtypes, kernel.GlobalLock.restype = [w.HGLOBAL], ctypes.c_void_p
+    kernel.GlobalUnlock.argtypes, kernel.GlobalFree.argtypes = [w.HGLOBAL], [w.HGLOBAL]
+    data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\0\0"
+    for _ in range(10):                        # another program may have it open for a moment
+        if user.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        return False
+    try:
+        user.EmptyClipboard()
+        mem = kernel.GlobalAlloc(0x0002, len(data))           # GMEM_MOVEABLE
+        ptr = kernel.GlobalLock(mem) if mem else None
+        if not ptr:
+            return False
+        ctypes.memmove(ptr, data, len(data))
+        kernel.GlobalUnlock(mem)
+        if not user.SetClipboardData(13, mem):                 # CF_UNICODETEXT; Windows owns mem from here
+            kernel.GlobalFree(mem)
+            return False
+        return True
+    finally:
+        user.CloseClipboard()
+
 # ---- transfers that can continue after the connection drops
 # The sender gives every file a random id ("tid"). If the connection breaks, the receiver keeps the
 # .part file; the sender asks GET /partial?tid=.. how much arrived and uploads the rest with offset=..
@@ -285,13 +337,15 @@ RUNNABLE = {".exe", ".msi", ".bat", ".cmd", ".com", ".scr", ".ps1", ".vbs", ".vb
             ".lnk", ".reg", ".pif", ".cpl", ".jar", ".py", ".pyw", ".msc", ".url", ".appref-ms", ".msix", ".appx"}
 
 
-def add_history(direction, name, size, other, path=None, folder=None, folder_path=None, batch=""):
+def add_history(direction, name, size, other, path=None, folder=None, folder_path=None, batch="", text=None):
     entry = {"id": uuid.uuid4().hex[:12], "dir": direction, "name": name, "size": size, "other": other,
              "time": time.time(), "path": path, "folder": folder, "folder_path": folder_path, "batch": batch}
+    if text is not None:                       # a text or link instead of a file (1.6.0+)
+        entry["text"] = text
     with LOCK:
         HISTORY.insert(0, entry)
         del HISTORY[HISTORY_MAX:]
-        if direction == "in":
+        if direction == "in" and text is None:
             ARRIVED.append(entry)
     HISTORY_DIRTY.set()
 
@@ -545,6 +599,8 @@ def group_history(entries, limit):
                "can_open": bool(r["folder_path"] if r["folder"] else r["path"]) and
                (bool(r["folder"]) or os.path.splitext(r["name"])[1].lower() not in RUNNABLE),
                "can_show": bool(r["folder_path"] or r["path"])}
+        if isinstance(r.get("text"), str):
+            row["text"] = r["text"]
         out.append(row)
         if key:
             seen[key] = row
@@ -607,6 +663,7 @@ class Tray:
     def __init__(self):
         self.data = None
         self.folder = None
+        self.show = False                      # clicking the notification opens LanShare (texts)
 
     def start(self):
         if os.name == "nt":
@@ -684,6 +741,8 @@ class Tray:
                         show_ui()
                     elif lp == 0x0205:         # right click
                         menu(hwnd)
+                    elif lp == 0x0405 and self.show:                 # notification about a text clicked
+                        show_ui()
                     elif lp == 0x0405 and self.folder and os.path.isdir(self.folder):   # notification clicked
                         open_folder(self.folder)
                     return 0
@@ -719,11 +778,11 @@ class Tray:
             user.TranslateMessage(ctypes.byref(msg))
             user.DispatchMessageW(ctypes.byref(msg))
 
-    def notify(self, title, text, folder=None):
+    def notify(self, title, text, folder=None, show=False):
         d = self.data
         if not d:
             return
-        self.folder = folder
+        self.folder, self.show = folder, show
         d.uFlags, d.szInfoTitle, d.szInfo, d.dwInfoFlags = 1 | 2 | 4 | 0x10, title[:63], text[:255], 4 | 0x20
         if not self.shell.Shell_NotifyIconW(1, self.ctypes.byref(d)):
             print("  ! tray: Windows did not take the notification")
@@ -882,6 +941,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "trusted": [{"key": k, "name": v.get("name", "?"), "ip": v.get("ip", "")}
                                                for k, v in trusted_devices().items()],
                                    "incoming": incoming, "offers": offers, "outgoing": dict(OUTGOING),
+                                   "texts": list(TEXTS),
                                    "to_stage": any(not f["taken"] for f in list(STAGED.values())),
                                    "windows": integrations(), "setup_done": bool(load_settings().get("setup_done")),
                                    "now": time.time()})
@@ -897,7 +957,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.receive_offer(q)
         if u.path == "/discard":                   # the sender cancelled: drop what arrived
             return self.discard_partial(q)
+        if u.path == "/text":                      # a device sends text or a link (1.6.0+)
+            return self.receive_text(q)
         if not self.is_local():
+            self.close_connection = True           # its body is not read: don't take it for the next request
             return self.send_json({"error": "forbidden"}, 403)
         if u.path == "/api/send":
             return self.forward_file(q)
@@ -937,6 +1000,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": f"Windows did not allow that: {e}"}, 500)
             save_settings(setup_done=True)
             return self.send_json({"ok": True, "windows": integrations()})
+        if u.path == "/api/send-text":             # send the text typed or pasted on the page
+            return self.send_text(q)
+        if u.path == "/api/text/seen":             # the page showed (or closed) a received text
+            with LOCK:
+                TEXTS[:] = [t for t in TEXTS if t["id"] != q.get("id")]
+            return self.send_json({"ok": True})
+        if u.path == "/api/open-link":             # "Open link" on a received text: the default browser
+            url = (q.get("url") or "").strip()
+            if not is_link(url):
+                return self.send_json({"error": "not a web link"}, 400)
+            webbrowser.open(url)
+            return self.send_json({"ok": True})
         if u.path == "/api/offer":                 # ask the other device to accept a batch
             return self.forward_offer(q)
         if u.path == "/api/offer-reply":           # the user tapped Accept or Decline
@@ -1188,6 +1263,74 @@ class Handler(BaseHTTPRequestHandler):
         if decision is None:
             return self.send_json({"error": f"no answer from {STATE['name']}"}, 408)
         return self.send_json({"error": f"{STATE['name']} declined"}, 403)
+
+    def read_text_body(self):
+        """The "text" of a JSON body, or None if it is missing or too long."""
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length < 0 or length > 4 * TEXT_MAX + 1024:
+            self.drain(max(length, 0), 5)
+            return None
+        try:
+            text = json.loads(self.rfile.read(length) or b"{}").get("text")
+        except (ValueError, AttributeError):
+            return None
+        return text if isinstance(text, str) and 0 < len(text) <= TEXT_MAX else None
+
+    def receive_text(self, q):
+        """Another device sends text or a link: show it on the page (and copy it, if the device is trusted)."""
+        text = self.read_text_body()
+        if text is None:
+            self.close_connection = True
+            return self.send_json({"error": "bad text"}, 400)
+        if not STATE["receiving"]:
+            return self.send_json({"error": "receiving is turned off"}, 403)
+        ip = self.client_address[0]
+        sender = q.get("from", ip)[:64]
+        trusted = is_trusted(trust_key(ip, sender, q.get("id", "")[:64]), self.headers.get("X-LanShare-Key", "")[:128])
+        copied = False
+        if trusted:
+            try:
+                copied = set_clipboard(text)
+            except Exception as e:
+                print(f"  ! clipboard: {e!r}")
+        add_history("in", text_title(text), len(text.encode("utf-8")), sender, text=text)
+        with LOCK:
+            TEXTS.append({"id": uuid.uuid4().hex[:12], "from": sender, "text": text, "time": time.time(), "copied": copied})
+            del TEXTS[:-20]                    # a flood of texts must not pile up
+        print(f"  <- text from {sender} ({ip}), {len(text)} characters" + (", copied" if copied else ""))
+        if time.time() - LAST_UI[0] > 3:       # LanShare isn't open: say so next to the clock
+            TRAY.notify(f"Text from {sender}" + (" (copied)" if copied else ""), text_title(text), show=True)
+        return self.send_json({"ok": True, "copied": copied})
+
+    def send_text(self, q):
+        """Pass text from the page on to the peer."""
+        text = self.read_text_body()
+        if text is None:
+            return self.send_json({"error": "The text is empty or too long (100,000 characters at most)."}, 400)
+        peer = next((p for p in live_peers() if p["id"] == q.get("peer")), None)
+        if not peer:
+            return self.send_json({"error": "device is no longer online"}, 404)
+        body = json.dumps({"text": text}).encode()
+        try:
+            conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=20)
+            conn.request("POST", "/text?" + urllib.parse.urlencode({"from": STATE["name"], "id": STATE["id"]}), body,
+                         {"Content-Type": "application/json", "X-LanShare-Key": send_key(peer["id"])})
+            resp = conn.getresponse()
+            try:
+                result = json.loads(resp.read() or b"{}")
+            except ValueError:
+                result = {}
+            conn.close()
+        except OSError as e:
+            print(f"  ! could not reach {peer['name']}: {e}")
+            return self.send_json({"error": f"could not reach {peer['name']}. Is LanShare open there, on the same Wi-Fi?"}, 502)
+        if resp.status == 404 or (resp.status == 403 and result.get("error") == "forbidden"):
+            return self.send_json({"error": f"{peer['name']} has an older LanShare that can't receive text. "
+                                            "Update LanShare there first."}, 409)
+        if resp.status != 200:
+            return self.send_json({"error": result.get("error") or f"not accepted ({resp.status})"}, 403)
+        add_history("out", text_title(text), len(text.encode("utf-8")), peer["name"], text=text)
+        return self.send_json({"ok": True, "copied": bool(result.get("copied"))})
 
     def forward_offer(self, q):
         """Pass the browser's file list to the peer and wait for its user to accept."""
@@ -1632,6 +1775,11 @@ details summary{cursor:pointer;color:var(--mute);font-size:13px;margin-top:6px}
 .staged{display:flex;align-items:center;gap:10px;padding:8px 2px;border-bottom:1px solid var(--line2)}
 .staged b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 #stagebox{margin-top:14px;border:1px solid var(--line);border-radius:12px;padding:10px 14px 14px}
+#textbox{margin-top:16px;padding-top:14px;border-top:1px solid var(--line2)}
+textarea{font:inherit;width:100%;min-height:74px;max-height:260px;resize:vertical;padding:9px 11px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);outline:none;display:block}
+textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 20%,transparent)}
+.textview{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0 2px;font-size:14px;user-select:text}
+.ft.text{--c:#0d9488}
 /* ---- transfers */
 .job{padding:12px 0;border-bottom:1px solid var(--line2)}.job:last-child{border-bottom:0}
 .bar{height:6px;background:var(--line2);border-radius:4px;overflow:hidden;margin-top:8px}
@@ -1697,6 +1845,7 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
 <symbol id="i-radar" viewBox="0 0 24 24"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16.1a5 5 0 0 1 7 0"/><path d="M1.4 9a16 16 0 0 1 21.2 0"/><circle cx="12" cy="20" r="1"/></symbol>
 <symbol id="i-in" viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></symbol>
 <symbol id="i-out" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+<symbol id="i-text" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></symbol>
 <symbol id="i-power" viewBox="0 0 24 24"><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><path d="M12 2v10"/></symbol>
 </defs></svg>
 <aside id="side">
@@ -1737,6 +1886,9 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
     <div class="row" style="margin-top:12px"><button onclick="$('pick').click()"><svg class="i"><use href="#i-file"/></svg>Choose files</button><button onclick="$('pickdir').click()"><svg class="i"><use href="#i-folder"/></svg>Choose a folder</button></div>
     <div id="stagebox" style="display:none"><div class="row" style="justify-content:space-between;margin-bottom:4px"><b id="stagehdr">Ready to send</b><button class="x" onclick="clearStaged()">Clear all</button></div>
      <div id="stagelist" style="max-height:240px;overflow:auto"></div><div class="row" style="justify-content:flex-end;margin-top:12px"><button class="primary" id="sendbtn" onclick="askSend()">Send</button></div></div>
+    <div id="textbox"><b style="display:block;margin-bottom:6px">Text or a link</b>
+     <textarea id="textinp" placeholder="Type or paste text, then send it. It arrives ready to copy." maxlength="100000" onkeydown="if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();sendText()}"></textarea>
+     <div class="row" style="justify-content:space-between;margin-top:8px"><span class="muted">Ctrl+Enter sends</span><button id="textbtn" onclick="sendText()"><svg class="i"><use href="#i-text"/></svg>Send text</button></div></div>
    </div>
   </div>
   <div class="card" id="xfercard" style="display:none"><h2>Transfers<span class="sp"></span><button class="bbtn" id="clrdone" onclick="clearDone()" style="text-transform:none;letter-spacing:0">Clear finished</button></h2><div id="incoming"></div><div id="jobs"></div></div>
@@ -1788,6 +1940,8 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
 <div id="ask" class="overlay"><div class="dialog"><h3>Incoming files</h3><div id="aq"></div><ul id="alist"></ul>
 <label class="row" style="gap:9px;flex-wrap:nowrap"><input type="checkbox" id="atrust" checked><span>Always accept from <b id="aname">this device</b> <span class="muted">(don't ask again)</span></span></label>
 <div class="acts" style="justify-content:space-between;align-items:center"><span class="muted" id="aleft"></span><div class="row"><button onclick="answer(false)">Decline</button><button class="primary" id="aok" onclick="answer(true)">Accept</button></div></div></div></div>
+<div id="txt" class="overlay"><div class="dialog"><h3 id="txtt">Text</h3><div class="muted" id="txtq"></div><div class="textview" id="txtv"></div>
+<div class="acts"><button onclick="closeText()">Close</button><button id="txtlink" style="display:none" onclick="openLink()">Open link</button><button class="primary" id="txtcopy" onclick="copyText()">Copy</button></div></div></div>
 <div id="dlg" class="overlay"><div class="dialog"><h3 id="dlgt"></h3><div id="dlgx" class="muted" style="font-size:14px"></div>
 <div class="acts"><button id="dlgno">Cancel</button><button class="primary" id="dlgok">OK</button></div></div></div>
 <div id="toasts"></div>
@@ -1823,19 +1977,21 @@ function hl(s,w){let h=esc(s);for(const x of w){if(!x)continue;const re=new RegE
 // ---- file types for History filters and icons
 const EXT={photo:'jpg jpeg png gif webp heic heif bmp tif tiff svg raw',video:'mp4 mov mkv avi webm m4v 3gp wmv',audio:'mp3 wav m4a aac flac ogg opus wma',
  doc:'pdf doc docx txt rtf odt xls xlsx csv ppt pptx md json html',zip:'zip rar 7z tar gz bz2 xz',app:'apk exe msi bat dmg'};
-function kindOf(r){if(r.folder)return 'folder';const e=(r.name.split('.').pop()||'').toLowerCase();for(const k in EXT)if(EXT[k].split(' ').includes(e))return k;return 'other'}
-function ftile(r){const k=kindOf(r),e=r.folder?'':(r.name.includes('.')?r.name.split('.').pop().slice(0,4).toUpperCase():'FILE');
+function kindOf(r){if(r.text!=null)return 'text';if(r.folder)return 'folder';const e=(r.name.split('.').pop()||'').toLowerCase();for(const k in EXT)if(EXT[k].split(' ').includes(e))return k;return 'other'}
+function ftile(r){if(r.text!=null)return '<div class="ft text"><svg class="i" style="width:20px;height:20px"><use href="#i-text"/></svg></div>';const k=kindOf(r),e=r.folder?'':(r.name.includes('.')?r.name.split('.').pop().slice(0,4).toUpperCase():'FILE');
  return `<div class="ft ${k}">${r.folder?'<svg class="i" style="width:20px;height:20px"><use href="#i-folder"/></svg>':esc(e)}</div>`}
-const CHIPS=[['all','All'],['in','Received'],['out','Sent'],['folder','Folders'],['photo','Photos'],['video','Videos'],['doc','Documents']];
+const CHIPS=[['all','All'],['in','Received'],['out','Sent'],['folder','Folders'],['photo','Photos'],['video','Videos'],['doc','Documents'],['text','Text']];
 function setFilter(f){hfilter=f;render()}
 function dayOf(t){const d=new Date(t*1000),n=new Date(),y=new Date(n-864e5);if(d.toDateString()===n.toDateString())return 'Today';if(d.toDateString()===y.toDateString())return 'Yesterday';
  return d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',...(d.getFullYear()===n.getFullYear()?{}:{year:'numeric'})})}
 function histRow(r,w){const b=(how,t)=>`<button class="bbtn" onclick="openItem('${r.id}','${how}')">${t}</button>`;
+ if(r.text!=null){const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
+  return `<div class="hrow">${ftile(r)}<div class="hmain" style="cursor:pointer" onclick="viewText('${r.id}')"><b title="${esc(r.text.slice(0,400))}">${hl(r.name,w)}</b><span>${dir} · ${isLink(r.text)?'link':'text'} · ${when(r.time)}</span></div><div class="hact"><button class="bbtn" onclick="viewText('${r.id}')">View</button><button class="bbtn" onclick="copyHist('${r.id}')">Copy</button></div></div>`}
  const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
  return `<div class="hrow">${ftile(r)}<div class="hmain"><b title="${esc(r.name)}">${hl(r.name,w)}</b><span>${dir} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} · ${when(r.time)}</span></div><div class="hact">${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div></div>`}
 function renderHistory(){const w=qWords();
  setH('chips',CHIPS.map(([k,l])=>`<button class="chip bbtn ${hfilter===k?'on':''}" onclick="setFilter('${k}')">${l}</button>`).join(''));
- const list=hist.filter(r=>(hfilter==='all'||(hfilter==='in'||hfilter==='out'?r.dir===hfilter:kindOf(r)===hfilter))&&matches(r.name+' '+r.other,w));
+ const list=hist.filter(r=>(hfilter==='all'||(hfilter==='in'||hfilter==='out'?r.dir===hfilter:kindOf(r)===hfilter))&&matches(r.name+' '+r.other+' '+(r.text||''),w));
  let out='',day=null;for(const r of list){const d=dayOf(r.time);if(d!==day){day=d;out+=`<div class="hday">${d}</div>`}out+=histRow(r,w)}
  setH('received',out||(hist.length?`<div class="empty"><div class="ic"><svg class="i"><use href="#i-search"/></svg></div>Nothing matches${w.length?' “'+esc($('q').value.trim())+'”':''}.</div>`
   :`<div class="empty"><div class="ic"><svg class="i"><use href="#i-hist"/></svg></div><b style="color:var(--ink)">No transfers yet</b><div class="muted">Files you send and receive will show up here.</div></div>`));
@@ -1879,7 +2035,7 @@ async function refresh(){try{const s=await (await fetch('/api/state')).json();la
  peers=s.peers;if(sel&&!peers.find(p=>p.id===sel))sel=null;
  if(!sel&&peers.length===1)sel=peers[0].id;
  const t=peers.find(p=>p.id===sel);$('target').textContent=t?'Sending to '+t.name:peers.length?'Pick a device on the left first':'';updStage();
- $('recv').checked=$('recv2').checked=s.me.receiving;showAsk((s.offers||[]).find(o=>!answered.has(o.id)));
+ $('recv').checked=$('recv2').checked=s.me.receiving;showAsk((s.offers||[]).find(o=>!answered.has(o.id)));showTexts(s.texts);
  $('incoming').innerHTML=s.incoming.map(r=>{const t=Math.max(s.now-r.start,.001);return `<div class="job"><div class="row" style="flex-wrap:nowrap"><svg class="i dirin" style="width:15px;height:15px"><use href="#i-in"/></svg><span style="flex:1;min-width:0;overflow-wrap:anywhere"><b>${esc(r.name)}</b> <span class="muted">from ${esc(r.from)} · ${fmt(r.got)} / ${fmt(r.total)} · ${fmt((r.got-r.base)/t)}/s</span></span></div><div class="bar"><i style="width:${r.total?r.got/r.total*100:0}%"></i></div></div>`}).join('');
  $('xfercard').style.display=s.incoming.length||$('jobs').children.length?'':'none';
  const active=s.incoming.length+queue.length+(busy?1:0);$('b-share').textContent=active;$('b-share').style.display=active?'':'none';
@@ -1974,6 +2130,26 @@ async function pump(){if(busy||!queue.length)return;busy=true;const j=current=qu
    if(g.failed.length)g.st(g.count>1?`${g.failed.length} of ${g.count} files failed (${g.msg})`:g.msg,true);
    else{g.el.classList.add('done');g.bar(1);g.st('done · '+(g.folder?g.count+' file'+(g.count===1?'':'s')+' · ':'')+fmt(g.total)+(!g.folder&&r.secs?' in '+r.secs.toFixed(1)+'s ('+fmt(f.size/Math.max(r.secs,.001))+'/s)':''))}}}
  busy=false;current=null;refresh();pump()}
+// ---- text and links
+const isLink=t=>/^https?:\/\/\S+$/i.test(t.trim());
+async function sendText(){const inp=$('textinp'),text=inp.value,t=peers.find(p=>p.id===sel);if(!text.trim())return inp.focus();if(!t){toast('Pick a device first',true);return}
+ const b=$('textbtn');b.disabled=true;
+ try{const r=await fetch('/api/send-text?peer='+t.id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});const d=await r.json();
+  if(!r.ok)throw new Error(d.error||'not sent');if(inp.value===text)inp.value='';toast((isLink(text)?'Link':'Text')+' sent to '+t.name+(d.copied?'. It is on its clipboard.':'.'));refresh()}
+ catch(e){toast(e.message||'Could not send the text',true)}finally{b.disabled=false}}
+async function copy(text){try{await navigator.clipboard.writeText(text);return true}catch(e){
+ const a=document.createElement('textarea');a.value=text;document.body.appendChild(a);a.select();const ok=document.execCommand('copy');a.remove();return ok}}
+let textShown=null,textQueue=[];const textsSeen=new Set();
+function showTexts(list){for(const t of list||[])if(!textsSeen.has(t.id)){textsSeen.add(t.id);textQueue.push(t)}if(!textShown&&textQueue.length)openText(textQueue.shift())}
+function openText(t){textShown=t;$('txtt').textContent=(t.dir==='out'?'Text to ':'Text from ')+t.from;$('txtv').textContent=t.text;
+ $('txtq').textContent=t.copied?'Already copied to this laptop\'s clipboard.':t.time?when(t.time):'';$('txtlink').style.display=isLink(t.text)?'':'none';
+ $('txtcopy').textContent='Copy';$('txt').classList.add('on');$('txtcopy').focus();if(t.id&&!t.hist)post('/api/text/seen?id='+t.id)}
+function closeText(){$('txt').classList.remove('on');textShown=null;if(textQueue.length)setTimeout(()=>openText(textQueue.shift()),150)}
+async function copyText(){if(!textShown)return;if(await copy(textShown.text)){$('txtcopy').textContent='Copied';toast('Copied to the clipboard.')}else toast('Could not copy. Select the text and press Ctrl+C.',true)}
+function openLink(){if(textShown&&isLink(textShown.text))post('/api/open-link?url='+encodeURIComponent(textShown.text.trim()))}
+function viewText(id){const r=hist.find(x=>x.id===id);if(r)openText({id,hist:true,from:r.other,dir:r.dir,text:r.text,time:r.time})}
+async function copyHist(id){const r=hist.find(x=>x.id===id);if(r&&await copy(r.text))toast('Copied to the clipboard.')}
+$('txt').onclick=e=>{if(e.target.id==='txt')closeText()};
 // ---- someone wants to send us files
 let askId=null;const answered=new Set();
 function showAsk(o){if(!o){if(askId){askId=null;$('ask').classList.remove('on');document.title='LanShare'}return}
@@ -1995,7 +2171,7 @@ function renderStage(){$('stagebox').style.display=staged.length?'':'none';const
  $('stagehdr').textContent='Ready to send · '+staged.length+' file'+(staged.length===1?'':'s')+(rows.some(r=>r.top)?' in '+rows.length+' item'+(rows.length===1?'':'s'):'')+' · '+fmt(staged.reduce((a,f)=>a+f.size,0));
  $('stagelist').innerHTML=rows.map(r=>r.top?`<div class="staged">${ftile({folder:true,name:r.top})}<b title="${esc(r.top)}">${esc(r.top)}</b><span class="muted">${r.count} file${r.count===1?'':'s'} · ${fmt(r.size)}</span><button class="x" title="Remove folder" data-t="${esc(r.top)}" onclick="unstageFolder(this.dataset.t)">✕</button></div>`
   :`<div class="staged">${ftile({name:r.file.name})}<b title="${esc(r.file.name)}">${esc(r.file.name)}</b><span class="muted">${fmt(r.file.size)}</span><button class="x" title="Remove" onclick="unstage(${r.i})">✕</button></div>`).join('');updStage()}
-function updStage(){const t=peers.find(p=>p.id===sel);$('sendbtn').disabled=!staged.length||!t;$('sendbtn').innerHTML=t?'<svg class="i"><use href="#i-send"/></svg>Send to '+esc(t.name):'Pick a device first'}
+function updStage(){const t=peers.find(p=>p.id===sel);$('textbtn').innerHTML='<svg class="i"><use href="#i-text"/></svg>'+(t?'Send text to '+esc(t.name):'Send text');$('sendbtn').disabled=!staged.length||!t;$('sendbtn').innerHTML=t?'<svg class="i"><use href="#i-send"/></svg>Send to '+esc(t.name):'Pick a device first'}
 let pending=null;
 function askSend(){const t=peers.find(p=>p.id===sel);if(!t||!staged.length)return;pending={files:staged.slice(),peer:t.id};
  const n=staged.length,tot=fmt(staged.reduce((a,f)=>a+f.size,0));
@@ -2005,9 +2181,12 @@ function askSend(){const t=peers.find(p=>p.id===sel);if(!t||!staged.length)retur
 function closeModal(){$('modal').classList.remove('on');pending=null}
 function confirmSend(){if(!pending)return;if(!peers.find(p=>p.id===pending.peer)){toast('That device went offline.',true);return closeModal()}
  sel=pending.peer;const files=pending.files;closeModal();staged=staged.filter(f=>!files.includes(f));renderStage();enqueue(files)}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('txt').classList.contains('on')){closeText();return}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('modal').classList.contains('on'))closeModal();if($('dlg').classList.contains('on'))$('dlgno').click()}});
 $('modal').onclick=e=>{if(e.target.id==='modal')closeModal()};
-document.addEventListener('paste',e=>{if(e.target.tagName==='INPUT')return;const fs=[...(e.clipboardData&&e.clipboardData.files||[])];
+document.addEventListener('paste',e=>{if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA')return;const fs=[...(e.clipboardData&&e.clipboardData.files||[])];
+ const pasted=!fs.length&&e.clipboardData&&e.clipboardData.getData('text/plain');
+ if(pasted){e.preventDefault();go('share');const inp=$('textinp');inp.value=pasted;inp.focus();return}
  if(fs.length){e.preventDefault();go('share');stage(fs.map((f,i)=>f.name&&f.name!=='image.png'?f:new File([f],'pasted-'+new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)+(fs.length>1?'-'+(i+1):'')+'.'+((f.type.split('/')[1]||'bin').replace('jpeg','jpg')),{type:f.type})))}});
 const d=$('drop');d.onclick=()=>$('pick').click();$('pick').onchange=e=>{stage(e.target.files);e.target.value=''};
 $('pickdir').onchange=e=>{stage(e.target.files);e.target.value=''};

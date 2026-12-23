@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.IntentCompat
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import android.content.Context
@@ -68,6 +69,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         share = LanShare.get(this)
         share.attach()
+        if (savedInstanceState == null) takeShared(intent)
         Updater.check(this, quiet = true)   // shows an "Update available" card if GitHub has a newer phone version
         // Android 17+: reach devices on the Wi-Fi at all. Android 13+: the "X wants to send you files"
         // notification when LanShare is in the background.
@@ -140,6 +142,29 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        takeShared(intent)
+    }
+
+    /** Another app's Share button picked LanShare: keep what it shared until the user picks a device. */
+    private fun takeShared(intent: Intent?) {
+        val i = intent ?: return
+        val uris = mutableListOf<Uri>()
+        when (i.action) {
+            Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { uris.add(it) }
+            Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { uris.addAll(it) }
+            else -> return
+        }
+        if (uris.isEmpty()) i.clipData?.let { clip -> for (n in 0 until clip.itemCount) clip.getItemAt(n).uri?.let { uris.add(it) } }
+        val text = i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.takeIf { it.isNotBlank() }?.take(TEXT_MAX)
+        if (uris.isEmpty() && text == null) {
+            Toast.makeText(this, "There was nothing LanShare could send.", Toast.LENGTH_LONG).show()
+            return
+        }
+        share.shared = Shared(uris.distinct(), if (uris.isEmpty()) text else null)
     }
 
     override fun onStart() { super.onStart(); share.inForeground = true; if (share.background) ReceiveService.sync(this, true) }

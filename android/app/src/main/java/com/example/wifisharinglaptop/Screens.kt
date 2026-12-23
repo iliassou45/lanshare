@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -59,7 +60,9 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
     val context = LocalContext.current
     var tab by rememberSaveable { mutableStateOf(Tab.SEND) }
     var viewing by remember { mutableStateOf<Transfer?>(null) }
+    var reading by remember { mutableStateOf<Transfer?>(null) }
     val open: (Transfer) -> Unit = { t ->
+        if (t.text != null) { reading = t; return@open }
         val mime = share.mimeOf(t)
         if (mime.startsWith("image/") || mime.startsWith("video/")) viewing = t else openWithApp(context, t, mime)
     }
@@ -90,12 +93,19 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
         }
     }
     viewing?.let { v -> MediaViewer(v, share.mimeOf(v), onClose = { viewing = null }) }
+    reading?.let { t ->
+        TextViewer(share, (if (t.incoming) "Text from " else "Text to ") + t.other, t.text ?: "", copied = false) { reading = null }
+    }
     Questions(share)
 }
 
-/** "X wants to send you files" and "Send to X?", shown over any screen. */
+/** "X wants to send you files", "Send to X?", texts that arrived and what another app shared, over any screen. */
 @Composable
 private fun Questions(share: LanShare) {
+    share.texts.firstOrNull()?.let { t ->
+        TextViewer(share, "Text from ${t.from}", t.text, t.copied) { share.closeText(t.key) }
+    }
+    share.shared?.let { ShareChooser(share, it) }
     share.offers.firstOrNull()?.let { o ->
         var always by remember(o.id) { mutableStateOf(false) }
         AlertDialog(
@@ -166,6 +176,10 @@ private fun SendScreen(
     val context = LocalContext.current
     val tick = rememberTick()
     var adding by remember { mutableStateOf(false) }
+    var writing by remember { mutableStateOf(false) }
+    if (writing) share.peers[share.selectedPeer]?.let { p ->
+        ComposeText(p.name, onClose = { writing = false }) { share.sendText(p, it) }
+    } ?: run { writing = false }
     if (adding) TextDialog("Add a device by IP", "IP address, for example 192.168.1.4", "", "Add", onClose = { adding = false }) { share.addManual(it) }
     val peers = share.peers.values.sortedBy { it.name }
     val target = peers.firstOrNull { it.id == share.selectedPeer }
@@ -213,8 +227,11 @@ private fun SendScreen(
                     SendButton("Photos & videos", R.drawable.ic_image, target != null, Modifier.weight(1f), pickMedia)
                     SendButton("Files", R.drawable.ic_file, target != null, Modifier.weight(1f), pickFiles)
                 }
-                SendButton(if (share.scanning) "Reading folder…" else "Folder", R.drawable.ic_folder,
-                    target != null && !share.scanning, Modifier.fillMaxWidth(), pickFolder)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SendButton(if (share.scanning) "Reading folder…" else "Folder", R.drawable.ic_folder,
+                        target != null && !share.scanning, Modifier.weight(1f), pickFolder)
+                    SendButton("Text or link", R.drawable.ic_text, target != null, Modifier.weight(1f)) { writing = true }
+                }
             }
         }
         val active = share.transfers.filter { it.active }
@@ -269,9 +286,101 @@ private fun SendButton(label: String, @DrawableRes icon: Int, enabled: Boolean, 
         Text(label, textAlign = TextAlign.Center)
     }
 
+/** Another app shared files or a link with LanShare: pick the device, and it is sent at once. */
+@Composable
+private fun ShareChooser(share: LanShare, s: Shared) {
+    val peers = share.peers.values.sortedBy { it.name }
+    val what = when {
+        s.uris.isEmpty() -> if (isLink(s.text ?: "")) "this link" else "this text"
+        else -> count(s.uris.size)
+    }
+    AlertDialog(
+        onDismissRequest = { share.shared = null },
+        title = { Text("Send $what to…") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (s.uris.isEmpty()) Text(s.text ?: "", maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium, color = muted())
+                if (peers.isEmpty()) Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    Spacer(Modifier.width(14.dp))
+                    Text("Looking for devices… Open LanShare on the laptop or other phone too.", style = MaterialTheme.typography.bodyMedium)
+                }
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    peers.forEach { p -> DeviceCard(p, false) { share.sendShared(p) } }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = { share.shared = null }) { Text("Cancel") } },
+    )
+}
+
+/** Write or paste a text or link and send it to [to]. */
+@Composable
+private fun ComposeText(to: String, onClose: () -> Unit, onSend: (String) -> Unit) {
+    val context = LocalContext.current
+    var text by rememberSaveable { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Send text to $to") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    text, { text = it.take(TEXT_MAX) }, minLines = 3, maxLines = 8, modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Type or paste text or a link") },
+                )
+                TextButton(onClick = {
+                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    val clip = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+                    if (!clip.isNullOrEmpty()) text = clip.take(TEXT_MAX)
+                    else android.widget.Toast.makeText(context, "The clipboard has no text.", android.widget.Toast.LENGTH_SHORT).show()
+                }, contentPadding = PaddingValues(horizontal = 0.dp)) { Text("Paste from clipboard") }
+            }
+        },
+        confirmButton = { Button(onClick = { onSend(text); onClose() }, enabled = text.isNotBlank()) { Text("Send") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
+    )
+}
+
+/** A received or sent text, with Copy and, for a web link, Open link. */
+@Composable
+private fun TextViewer(share: LanShare, title: String, text: String, copied: Boolean, onClose: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (copied) Text("Already copied. Paste it anywhere.", style = MaterialTheme.typography.bodyMedium, color = muted())
+                Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(text, Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(12.dp))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (isLink(text)) TextButton(onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(text.trim())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }.onFailure { android.widget.Toast.makeText(context, "No app on this phone can open this link", android.widget.Toast.LENGTH_LONG).show() }
+                }) { Text("Open link") }
+                Button(onClick = {
+                    if (share.copyText(text) && android.os.Build.VERSION.SDK_INT < 33)   // Android 13+ shows its own message
+                        android.widget.Toast.makeText(context, "Copied", android.widget.Toast.LENGTH_SHORT).show()
+                    onClose()
+                }) { Text("Copy") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
+    )
+}
+
 // ---------------------------------------------------------------------- History
 private val documents = setOf("pdf", "doc", "docx", "odt", "rtf", "txt", "md", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "epub")
-private val filters = listOf("All", "Received", "Sent", "Photos", "Videos", "Documents", "Folders", "Failed")
+private val filters = listOf("All", "Received", "Sent", "Photos", "Videos", "Documents", "Folders", "Text", "Failed")
 
 @Composable
 private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) -> Unit) {
@@ -291,13 +400,14 @@ private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) 
         when (filter) {
             "Received" -> t.incoming
             "Sent" -> !t.incoming
-            "Photos" -> iconFor(t.name) == R.drawable.ic_image
-            "Videos" -> iconFor(t.name) == R.drawable.ic_video
-            "Documents" -> t.name.substringAfterLast('.', "").lowercase() in documents
-            "Folders" -> '/' in t.name
+            "Photos" -> t.text == null && iconFor(t.name) == R.drawable.ic_image
+            "Videos" -> t.text == null && iconFor(t.name) == R.drawable.ic_video
+            "Documents" -> t.text == null && t.name.substringAfterLast('.', "").lowercase() in documents
+            "Folders" -> t.text == null && '/' in t.name
+            "Text" -> t.text != null
             "Failed" -> t.status == Transfer.Status.FAILED
             else -> true
-        } && words.all { t.name.contains(it, ignoreCase = true) || t.other.contains(it, ignoreCase = true) }
+        } && words.all { t.name.contains(it, ignoreCase = true) || t.other.contains(it, ignoreCase = true) || t.text?.contains(it, ignoreCase = true) == true }
     }
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
@@ -339,7 +449,7 @@ private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) 
 
 @Composable
 private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, showDate: Boolean, onOpen: (Transfer) -> Unit) {
-    val canOpen = t.status == Transfer.Status.DONE && t.uri != null
+    val canOpen = (t.status == Transfer.Status.DONE && t.uri != null) || (t.text != null && !t.active)
     val failed = t.status == Transfer.Status.FAILED
     Panel(Modifier.clip(cardShape).clickable(enabled = canOpen, onClickLabel = "Open") { onOpen(t) }) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -354,7 +464,7 @@ private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, 
                     when (t.status) {
                         Transfer.Status.WAITING -> t.note ?: "Waiting"
                         Transfer.Status.RUNNING -> t.note ?: "${humanSize(t.done.toDouble())} of ${humanSize(t.total.toDouble())} · ${humanSize(t.bytesPerSec)}/s"
-                        Transfer.Status.DONE -> "${humanSize(t.total.toDouble())} · $time"
+                        Transfer.Status.DONE -> (if (t.text == null) humanSize(t.total.toDouble()) else if (isLink(t.text)) "Link" else "Text") + " · $time"
                         Transfer.Status.FAILED -> "Failed: ${t.error ?: "unknown error"} · $time"
                     },
                     style = MaterialTheme.typography.bodySmall, color = if (failed) MaterialTheme.colorScheme.error else muted(),
@@ -370,7 +480,7 @@ private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, 
 @Composable
 private fun Thumbnail(t: Transfer) {
     val context = LocalContext.current
-    val icon = iconFor(t.name)
+    val icon = if (t.text != null) R.drawable.ic_text else iconFor(t.name)
     val picture = t.status == Transfer.Status.DONE && t.uri != null && (icon == R.drawable.ic_image || icon == R.drawable.ic_video)
     val bitmap by produceState<ImageBitmap?>(null, t.uri, picture) {
         value = if (!picture) null else withContext(Dispatchers.IO) {

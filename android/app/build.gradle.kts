@@ -31,8 +31,8 @@ android {
         applicationId = "io.github.iliassou45.lanshare"
         minSdk = 30
         targetSdk = 37
-        versionCode = 10700
-        versionName = "1.7.0"
+        versionCode = 10800
+        versionName = "1.8.0"
         buildConfigField("String", "UPDATE_BASE_URL", "\"$updateBaseUrl\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
