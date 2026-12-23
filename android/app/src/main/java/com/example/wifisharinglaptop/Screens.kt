@@ -62,9 +62,11 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
     var viewing by remember { mutableStateOf<Transfer?>(null) }
     var reading by remember { mutableStateOf<Transfer?>(null) }
     val open: (Transfer) -> Unit = { t ->
-        if (t.text != null) { reading = t; return@open }
-        val mime = share.mimeOf(t)
-        if (mime.startsWith("image/") || mime.startsWith("video/")) viewing = t else openWithApp(context, t, mime)
+        if (t.text != null) reading = t
+        else {
+            val mime = share.mimeOf(t)
+            if (mime.startsWith("image/") || mime.startsWith("video/")) viewing = t else openWithApp(context, t, mime)
+        }
     }
     BackHandler(enabled = tab != Tab.SEND) { tab = Tab.SEND }
     Scaffold(
@@ -177,7 +179,7 @@ private fun SendScreen(
     val tick = rememberTick()
     var adding by remember { mutableStateOf(false) }
     var writing by remember { mutableStateOf(false) }
-    if (writing) share.peers[share.selectedPeer]?.let { p ->
+    if (writing) share.selectedPeer?.let { share.peers[it] }?.let { p ->
         ComposeText(p.name, onClose = { writing = false }) { share.sendText(p, it) }
     } ?: run { writing = false }
     if (adding) TextDialog("Add a device by IP", "IP address, for example 192.168.1.4", "", "Add", onClose = { adding = false }) { share.addManual(it) }
