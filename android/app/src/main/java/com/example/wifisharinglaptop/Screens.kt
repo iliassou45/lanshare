@@ -64,6 +64,7 @@ fun LanShareApp(share: LanShare, pickMedia: () -> Unit, pickFiles: () -> Unit, p
     val open: (Transfer) -> Unit = { t ->
         if (t.text != null) reading = t
         else {
+            share.markOpened(t)
             val mime = share.mimeOf(t)
             if (mime.startsWith("image/") || mime.startsWith("video/")) viewing = t else openWithApp(context, t, mime)
         }
@@ -271,7 +272,8 @@ private fun SendScreen(
         }
         item {
             if (lastMessage == null) Text("No messages yet.", style = MaterialTheme.typography.bodyMedium, color = muted())
-            else TransferCard(lastMessage, tick, showDate = true) { showMessage(it.chatKey) }
+            else TransferCard(lastMessage, tick, showDate = true,
+                isNew = lastMessage.incoming && lastMessage.startedAt > (share.readAt[lastMessage.chatKey] ?: 0L)) { showMessage(it.chatKey) }
         }
         item {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -481,6 +483,7 @@ private fun ChatScreen(share: LanShare, modifier: Modifier, c: Conversation, onB
     var draft by rememberSaveable(c.key) { mutableStateOf("") }
     LaunchedEffect(msgs.size) { if (msgs.isNotEmpty()) list.scrollToItem(msgs.size - 1) }
     val newest = msgs.lastOrNull { it.incoming }?.startedAt ?: 0L
+    val newSince = remember(c.key) { share.readAt[c.key] ?: 0L }     // what came after this shows "New"
     LaunchedEffect(c.key, newest) { if (newest > 0) share.markRead(c.key, newest) }
     Column(modifier) {
         Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -497,7 +500,7 @@ private fun ChatScreen(share: LanShare, modifier: Modifier, c: Conversation, onB
             if (msgs.isEmpty()) item {
                 Empty(R.drawable.ic_text, "No messages yet", "Write one below. Tap a message to copy it or open its link.")
             }
-            items(msgs, key = { it.key }) { m -> Bubble(m) { onOpen(m) } }
+            items(msgs, key = { it.key }) { m -> Bubble(m, m.incoming && m.startedAt > newSince) { onOpen(m) } }
         }
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Bottom) {
             OutlinedTextField(
@@ -514,7 +517,7 @@ private fun ChatScreen(share: LanShare, modifier: Modifier, c: Conversation, onB
 }
 
 @Composable
-private fun Bubble(m: Transfer, onClick: () -> Unit) {
+private fun Bubble(m: Transfer, isNew: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val mine = !m.incoming
     val shape = RoundedCornerShape(18.dp, 18.dp, if (mine) 4.dp else 18.dp, if (mine) 18.dp else 4.dp)
@@ -531,10 +534,12 @@ private fun Bubble(m: Transfer, onClick: () -> Unit) {
                     Transfer.Status.FAILED -> "not sent: ${m.error ?: "error"}"
                     Transfer.Status.DONE -> DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(m.startedAt))
                 }
-                Text(status, style = MaterialTheme.typography.labelSmall,
-                    color = if (m.status == Transfer.Status.FAILED) (if (mine) colors.onPrimary else colors.error)
-                    else (if (mine) colors.onPrimary else colors.onSurfaceVariant).copy(alpha = 0.75f),
-                    modifier = Modifier.align(Alignment.End))
+                Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                    if (isNew) { NewTag(); Spacer(Modifier.width(8.dp)) }
+                    Text(status, style = MaterialTheme.typography.labelSmall,
+                        color = if (m.status == Transfer.Status.FAILED) (if (mine) colors.onPrimary else colors.error)
+                        else (if (mine) colors.onPrimary else colors.onSurfaceVariant).copy(alpha = 0.75f))
+                }
             }
         }
     }
@@ -628,7 +633,7 @@ private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) 
 }
 
 @Composable
-private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, showDate: Boolean, onOpen: (Transfer) -> Unit) {
+private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, showDate: Boolean, isNew: Boolean = t.isNewFile, onOpen: (Transfer) -> Unit) {
     val canOpen = (t.status == Transfer.Status.DONE && t.uri != null) || (t.text != null && !t.active)
     val failed = t.status == Transfer.Status.FAILED
     Panel(Modifier.clip(cardShape).clickable(enabled = canOpen, onClickLabel = "Open") { onOpen(t) }) {
@@ -636,7 +641,10 @@ private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, 
             Thumbnail(t)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(t.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isNew) { NewTag(); Spacer(Modifier.width(6.dp)) }
+                    Text(t.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                }
                 Text(if (t.incoming) "From ${t.other}" else "To ${t.other}", style = MaterialTheme.typography.bodyMedium, color = muted(),
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val time = if (showDate) whenText(t.startedAt) else DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(t.startedAt))
@@ -686,6 +694,7 @@ private fun GridTile(t: Transfer, modifier: Modifier, onOpen: (Transfer) -> Unit
             Thumbnail(t, Modifier.fillMaxWidth().aspectRatio(1f), px = 400)
             if (iconFor(t.name) == R.drawable.ic_video && t.status == Transfer.Status.DONE)
                 Icon(painterResource(R.drawable.ic_video), null, Modifier.align(Alignment.BottomStart).padding(6.dp).size(18.dp), tint = Color.White)
+            if (t.isNewFile) NewTag(Modifier.align(Alignment.TopStart).padding(6.dp))
             if (t.status == Transfer.Status.FAILED)
                 Text("Failed", Modifier.align(Alignment.TopStart).padding(6.dp).background(MaterialTheme.colorScheme.error, RoundedCornerShape(6.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.onError, style = MaterialTheme.typography.labelSmall)
@@ -696,6 +705,16 @@ private fun GridTile(t: Transfer, modifier: Modifier, onOpen: (Transfer) -> Unit
             color = muted(), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
+
+/** A received file not opened yet. */
+private val Transfer.isNewFile: Boolean get() = text == null && incoming && !opened && status == Transfer.Status.DONE
+
+/** The red "NEW" mark on what came in and was not opened or read yet. */
+@Composable
+private fun NewTag(modifier: Modifier = Modifier) = Text(
+    "NEW", modifier.background(Color(0xFFEF4444), RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 1.dp),
+    color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
+)
 
 /** Back to the Home tab, at the top of the other tabs. */
 @Composable

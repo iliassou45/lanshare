@@ -125,6 +125,8 @@ data class Transfer(
     val text: String? = null,
     /** The other device's id, for messages: keeps one conversation per device even if it is renamed. */
     val peerId: String? = null,
+    /** False for a received file until it is opened: it shows "New" until then. */
+    val opened: Boolean = true,
 ) {
     /** Which conversation a message belongs to. */
     val chatKey: String get() = peerId?.ifEmpty { null } ?: "name:$other"
@@ -524,7 +526,7 @@ class LanShare private constructor(private val context: Context) {
             file = Partial(uri, UUID.randomUUID().toString(), shown, total, s)
             if (tid != null) partials[tid] = file
             val start = System.currentTimeMillis()
-            ui { transfers.add(0, Transfer(file.key, shown, from, true, 0, total, start, Transfer.Status.RUNNING, uri = uri.toString())) }
+            ui { transfers.add(0, Transfer(file.key, shown, from, true, 0, total, start, Transfer.Status.RUNNING, uri = uri.toString(), opened = false)) }
         }
         var got = offset
         var lastUi = 0L
@@ -1081,6 +1083,13 @@ class LanShare private constructor(private val context: Context) {
     }
 
     // ------------------------------------------------------------------ history
+    /** A received file was opened: no more "New" on it. */
+    fun markOpened(t: Transfer) {
+        if (t.opened) return
+        val i = transfers.indexOfFirst { it.key == t.key }
+        if (i >= 0) { transfers[i] = transfers[i].copy(opened = true); saveHistory() }
+    }
+
     /** Remove every finished or failed transfer from the list and from storage. */
     fun clearHistory() {
         transfers.removeAll { it.status == Transfer.Status.DONE || it.status == Transfer.Status.FAILED }
@@ -1095,7 +1104,7 @@ class LanShare private constructor(private val context: Context) {
                 arr.put(JSONObject().put("key", t.key).put("name", t.name).put("other", t.other)
                     .put("incoming", t.incoming).put("done", t.done).put("total", t.total)
                     .put("startedAt", t.startedAt).put("status", t.status.name).put("error", t.error ?: "").put("uri", t.uri ?: "")
-                    .apply { t.text?.let { put("text", it) }; t.peerId?.let { put("peer", it) } })
+                    .apply { t.text?.let { put("text", it) }; t.peerId?.let { put("peer", it) }; if (!t.opened) put("opened", false) })
             }
         val text = arr.toString()
         thread(isDaemon = true) {
@@ -1124,6 +1133,7 @@ class LanShare private constructor(private val context: Context) {
                 uri = o.optString("uri").ifEmpty { null },
                 text = if (o.has("text")) o.optString("text") else null,
                 peerId = o.optString("peer").ifEmpty { null },
+                opened = o.optBoolean("opened", true),
             ))
         }
     }
