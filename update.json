@@ -1,11 +1,11 @@
 {
-  "version": "1.7.0",
-  "notes": "Home and Files pages: Files shows photos and videos as big pictures in a Grid view, Home buttons, a red dot and blinking taskbar button when something arrives, and a shield on trusted devices.",
+  "version": "1.7.1",
+  "notes": "A red New mark on files and messages you haven't opened yet.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "439e98eab06288d74ab4dbe886784408d0d865136425bfed64559a75386ebbee",
-      "size": 167655
+      "sha256": "136b581536691f802ed906b2f19fc93dbe5b6edf257f93848d047f5a7b3df0c5",
+      "size": 169161
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",

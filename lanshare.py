@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.7.0"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.7.1"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -349,6 +349,8 @@ def add_history(direction, name, size, other, path=None, folder=None, folder_pat
     if text is not None:                       # a message: text or a link instead of a file (1.6.0+)
         entry["text"] = text
         entry["peer"] = peer                   # the other device's id ("" for devices that don't send one)
+    elif direction == "in":
+        entry["opened"] = False                # shows "New" until it is opened or shown (1.7.1+)
     with LOCK:
         HISTORY.insert(0, entry)
         del HISTORY[HISTORY_MAX:]
@@ -357,6 +359,16 @@ def add_history(direction, name, size, other, path=None, folder=None, folder_pat
     HISTORY_DIRTY.set()
     if direction == "in":
         flash_window()
+
+
+def mark_opened(r):
+    """It was opened or shown: no more "New" on it (on every file of it, for a folder)."""
+    with LOCK:
+        for e in HISTORY:
+            if e is r or (r["folder"] and e["folder"] == r["folder"] and e["dir"] == r["dir"] and
+                          (e["folder_path"] or e["batch"]) == (r["folder_path"] or r["batch"])):
+                e["opened"] = True
+    HISTORY_DIRTY.set()
 
 
 def flash_window():
@@ -640,6 +652,8 @@ def group_history(entries, limit):
         elif not r["folder"] and r["path"]:
             ext = os.path.splitext(r["name"])[1].lower()
             row["media"] = "image" if ext in IMAGE_EXT else "video" if ext in VIDEO_EXT else ""
+        if r["dir"] == "in" and r.get("opened") is False:
+            row["new"] = True
         out.append(row)
         if key:
             seen[key] = row
@@ -1615,6 +1629,7 @@ class Handler(BaseHTTPRequestHandler):
                 show_in_folder(path)
         except OSError as e:
             return self.send_json({"error": f"Windows could not open it: {e}"}, 500)
+        mark_opened(r)
         self.send_json({"ok": True})
 
     def browse_proxy(self, path, q):
@@ -1924,6 +1939,8 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,va
 .conv .avatar{width:38px;height:38px;position:relative}.conv .online{position:absolute;right:-2px;bottom:-2px;border:2px solid var(--panel);box-shadow:none;width:11px;height:11px}
 .conv .pinfo span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .conv .badge{margin-left:0}
+.newtag,.hmain .newtag{display:inline-block;background:#ef4444;color:#fff;border-radius:9px;font-size:10px;font-weight:700;letter-spacing:.04em;padding:0 7px;line-height:17px;margin-right:6px;vertical-align:1px;text-transform:uppercase;flex:none}
+.gtile{position:relative}.gtile>.newtag{position:absolute;top:8px;left:8px;z-index:2;box-shadow:0 1px 4px rgba(0,0,0,.3)}
 .chat{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--bg)}
 .chat-head{height:58px;flex:none;display:flex;align-items:center;gap:11px;padding:0 22px;border-bottom:1px solid var(--line);background:var(--panel)}
 .chat-head b{font-size:15px}
@@ -2138,7 +2155,7 @@ function dialog(title,text,ok,danger){return new Promise(res=>{$('dlgt').textCon
  const done=v=>{$('dlg').classList.remove('on');res(v)};b.onclick=()=>done(true);$('dlgno').onclick=()=>done(false);$('dlg').onclick=e=>{if(e.target.id==='dlg')done(false)};$('dlg').classList.add('on');b.focus()})}
 // ---- navigation, search, theme
 const TITLES={share:'Home',messages:'Messages',history:'Files',settings:'Settings'},HOLD={share:'Search devices',messages:'Search messages',history:'Search files and devices'};
-function go(v){view=v;for(const a of document.querySelectorAll('nav a'))a.classList.toggle('on',a.dataset.v===v);
+function go(v){if(v!==view)newSince={k:null,t:0};view=v;for(const a of document.querySelectorAll('nav a'))a.classList.toggle('on',a.dataset.v===v);
  for(const s of document.querySelectorAll('.view'))s.classList.toggle('on',s.id==='v-'+v);$('vtitle').textContent=TITLES[v];
  $('searchbox').style.visibility=v==='settings'?'hidden':'';$('homebtn').style.display=v==='share'?'none':'';$('q').placeholder=HOLD[v]||'';history.replaceState(null,'','#'+v);
  if(v==='history'){localStorage.setItem('seen',String(Date.now()/1000));$('b-history').style.display='none'}render();if(v==='messages'){loadMessages();scrollChat(true)}}
@@ -2168,7 +2185,7 @@ function histRow(r,w){const b=(how,t)=>`<button class="bbtn" onclick="openItem('
  if(r.text!=null){const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
   return `<div class="hrow">${ftile(r)}<div class="hmain" style="cursor:pointer" onclick="viewText('${r.id}')"><b title="${esc(r.text.slice(0,400))}">${hl(r.name,w)}</b><span>${dir} · ${isLink(r.text)?'link':'text'} · ${when(r.time)}</span></div><div class="hact"><button class="bbtn" onclick="viewText('${r.id}')">View</button><button class="bbtn" onclick="copyHist('${r.id}')">Copy</button></div></div>`}
  const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
- return `<div class="hrow">${r.media?thumb(r,'rthumb'):ftile(r)}<div class="hmain"><b title="${esc(r.name)}">${hl(r.name,w)}</b><span>${dir} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} · ${when(r.time)}</span></div><div class="hact">${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div></div>`}
+ return `<div class="hrow">${r.media?thumb(r,'rthumb'):ftile(r)}<div class="hmain"><b title="${esc(r.name)}">${r.new?'<span class="newtag">New</span>':''}${hl(r.name,w)}</b><span>${dir} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} · ${when(r.time)}</span></div><div class="hact">${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div></div>`}
 // Files page: a list, or a grid with big pictures for photos and videos
 let fview=localStorage.getItem('fview')||'list';
 function setFView(v){fview=v;localStorage.setItem('fview',v);renderHistory()}
@@ -2177,7 +2194,7 @@ function thumb(r,cls){const u='/api/file?id='+r.id;
  if(r.media==='video')return `<div class="${cls}"><video preload="metadata" muted src="${u}#t=0.5"></video><span class="play">▶</span></div>`;
  return ftile(r)}
 function gridTile(r,w){const act=r.can_open?`openItem('${r.id}','open')`:r.can_show?`openItem('${r.id}','show')`:'';
- return `<div class="gtile" title="${esc(r.name)}"><div class="gth" ${act?`onclick="${act}"`:''}>${r.media?thumb(r,'gimg'):`<div class="gicon">${ftile(r)}</div>`}</div>
+ return `<div class="gtile" title="${esc(r.name)}">${r.new?'<span class="newtag">New</span>':''}<div class="gth" ${act?`onclick="${act}"`:''}>${r.media?thumb(r,'gimg'):`<div class="gicon">${ftile(r)}</div>`}</div>
   <div class="gmeta"><b>${hl(r.name,w)}</b><span>${r.dir==='in'?'from':'to'} ${hl(r.other,w)} · ${r.folder?r.count+' files · ':''}${fmt(r.size)}</span>
   <div class="gact">${r.can_open?`<button class="bbtn" onclick="openItem('${r.id}','open')">Open</button>`:''}${r.can_show&&!r.folder?`<button class="bbtn" onclick="openItem('${r.id}','show')">Show in folder</button>`:''}</div></div></div>`}
 function renderHistory(){const w=qWords();
@@ -2207,14 +2224,14 @@ function render(){renderPeers();renderHistory();renderMessages();renderRecent()}
 // Home page: only the newest message and the newest file; their pages have the rest.
 function renderRecent(){
  const rm=msgs.slice(-1);
- setH('recmsgs',rm.length?rm.map(m=>`<div class="rrow" data-k="${esc(keyOf(m))}" onclick="openChat(this.dataset.k)">${ftile({text:''})}<div class="hmain"><b>${esc(m.other)}</b><span style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${m.dir==='out'?'You: ':''}${esc(m.text.slice(0,120))}</span></div><span class="muted" style="font-size:12px">${when(m.time)}</span><div class="hact"><button class="bbtn" data-id="${m.id}" onclick="event.stopPropagation();copyMsg(this.dataset.id,this)">Copy</button></div></div>`).join('')
+ setH('recmsgs',rm.length?rm.map(m=>`<div class="rrow" data-k="${esc(keyOf(m))}" onclick="openChat(this.dataset.k)">${ftile({text:''})}<div class="hmain"><b>${m.dir==='in'&&m.time>readAt(keyOf(m))?'<span class="newtag">New</span>':''}${esc(m.other)}</b><span style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${m.dir==='out'?'You: ':''}${esc(m.text.slice(0,120))}</span></div><span class="muted" style="font-size:12px">${when(m.time)}</span><div class="hact"><button class="bbtn" data-id="${m.id}" onclick="event.stopPropagation();copyMsg(this.dataset.id,this)">Copy</button></div></div>`).join('')
   :'<div class="muted" style="padding:4px 0">No messages yet. Open Messages to write to a device.</div>');
  const rf=hist.filter(r=>r.text==null).slice(0,1);
- setH('recfiles',rf.length?rf.map(r=>`<div class="rrow" ${r.can_open?`onclick="openItem('${r.id}','open')"`:r.can_show?`onclick="openItem('${r.id}','show')"`:''} title="${esc(r.name)}">${thumb(r,'rthumb')}<div class="hmain"><b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${esc(r.name)}</b><span>${r.dir==='in'?'from':'to'} ${esc(r.other)} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)}</span></div><span class="muted" style="font-size:12px">${when(r.time)}</span><div class="hact">${r.can_show&&!r.folder?`<button class="bbtn" onclick="event.stopPropagation();openItem('${r.id}','show')">Show in folder</button>`:''}</div></div>`).join('')
+ setH('recfiles',rf.length?rf.map(r=>`<div class="rrow" ${r.can_open?`onclick="openItem('${r.id}','open')"`:r.can_show?`onclick="openItem('${r.id}','show')"`:''} title="${esc(r.name)}">${thumb(r,'rthumb')}<div class="hmain"><b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${r.new?'<span class="newtag">New</span>':''}${esc(r.name)}</b><span>${r.dir==='in'?'from':'to'} ${esc(r.other)} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)}</span></div><span class="muted" style="font-size:12px">${when(r.time)}</span><div class="hact">${r.can_show&&!r.folder?`<button class="bbtn" onclick="event.stopPropagation();openItem('${r.id}','show')">Show in folder</button>`:''}</div></div>`).join('')
   :'<div class="muted" style="padding:4px 0">No files yet. Files you send and receive show up here.</div>');badgeIcon()}
 async function setWin(k,on){const r=await post('/api/windows?'+k+'='+(on?1:0));if(!r.ok)toast((await r.json()).error,true);else toast(on?'Turned on.':'Turned off.');refresh()}
 async function setupAll(){const b=$('setupbtn');b.disabled=true;b.textContent='Turning on…';const r=await post('/api/windows?autostart=1&sendto=1');if(!r.ok)toast((await r.json()).error,true);else toast('LanShare now starts with Windows and is in the Send to menu.');b.disabled=false;b.textContent='Turn on both';refresh()}
-async function openItem(id,how){const r=await post('/api/history/open?id='+id+'&how='+how);if(!r.ok)toast((await r.json()).error,true)}
+async function openItem(id,how){const r=await post('/api/history/open?id='+id+'&how='+how);if(!r.ok)toast((await r.json()).error,true);else refresh()}
 async function clearHistory(){if(await dialog('Clear history?','This removes the list of sent and received files. The files themselves are not deleted.','Clear history',true)){await post('/api/history/clear');refresh()}}
 async function takeStaged(){const r=await (await post('/api/staged/take')).json();
  stage(r.files.map(f=>({name:f.name,size:f.size,_rel:f.rel,_pid:f.pid})));if(r.files.length)go('share')}
@@ -2375,6 +2392,7 @@ let msgs=[],msgStamp=null,chatKey=null,msgLoading=false;
 const keyOf=m=>m.peer||'name:'+m.other;
 async function loadMessages(){if(msgLoading)return;msgLoading=true;try{msgs=(await (await fetch('/api/messages')).json()).messages}catch(e){}finally{msgLoading=false}renderMessages()}
 function readAt(k){return +localStorage.getItem('read:'+k)||0}
+let newSince={k:null,t:0};   // messages that came after this time show "New" in the open chat
 function convList(){const by={};
  for(const m of msgs){const k=keyOf(m),c=by[k]||(by[k]={key:k,name:m.other,peer:m.peer,last:null,unread:0});c.name=m.other;c.last=m;if(m.dir==='in'&&m.time>readAt(k))c.unread++}
  for(const p of peers){const k=by[p.id]?p.id:Object.keys(by).find(k=>k==='name:'+p.name&&!by[k].peer)||p.id;const c=by[k]||(by[k]={key:k,name:p.name,peer:p.id,last:null,unread:0});c.name=p.name;c.online=p}
@@ -2392,9 +2410,10 @@ function renderMessages(){const convs=convList(),w=view==='messages'?qWords():[]
   :`<div class="empty"><div class="ic"><svg class="i"><use href="#i-text"/></svg></div>${w.length?'No conversation matches.':'No devices yet. Open LanShare on another device on this Wi-Fi.'}</div>`);
  const c=convs.find(c=>c.key===chatKey);
  setH('chathead',c?`<div class="avatar" style="width:34px;height:34px">${devIcon(c.online?c.online.device:'unknown')}</div><div><b>${esc(c.name)}</b><div class="muted" style="font-size:12px">${c.online?'Online · '+esc(c.online.ip):'Offline. Messages send when it is back on this Wi-Fi with LanShare open.'}</div></div>`:'<span class="muted">Pick a device</span>');
+ if(newSince.k!==chatKey)newSince={k:chatKey,t:readAt(chatKey)};
  const list=msgs.filter(m=>keyOf(m)===chatKey);let out='',day=null;
  for(const m of list){const d=dayOf(m.time);if(d!==day){day=d;out+=`<div class="mday">${d}</div>`}
-  out+=`<div class="bub ${m.dir}">${w.length?hl(m.text,w):linkify(m.text)}<div class="meta"><button class="cp" data-id="${m.id}" onclick="copyMsg(this.dataset.id,this)">Copy</button><span class="t">${new Date(m.time*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</span></div></div>`}
+  out+=`<div class="bub ${m.dir}">${w.length?hl(m.text,w):linkify(m.text)}<div class="meta">${m.dir==='in'&&m.time>newSince.t?'<span class="newtag">New</span>':''}<button class="cp" data-id="${m.id}" onclick="copyMsg(this.dataset.id,this)">Copy</button><span class="t">${new Date(m.time*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</span></div></div>`}
  const before=shown.msgs;setH('msgs',out||(c?`<div class="empty" style="margin:auto"><div class="ic"><svg class="i"><use href="#i-text"/></svg></div>No messages with ${esc(c.name)} yet.<div class="muted">Write one below. Links open in your browser when clicked.</div></div>`:''));
  if(before!==shown.msgs)scrollChat(false);
  if(c&&document.hasFocus()&&c.last)localStorage.setItem('read:'+c.key,String(c.last.time));
