@@ -1083,6 +1083,29 @@ class LanShare private constructor(private val context: Context) {
     }
 
     // ------------------------------------------------------------------ history
+    /**
+     * Take finished transfers off the list. Received files are also deleted from the phone; sent ones are
+     * the originals and are never touched. [done] gets how many files were deleted and how many could not be.
+     */
+    fun deleteTransfers(keys: Set<String>, done: (deleted: Int, failed: Int) -> Unit) {
+        val rows = transfers.filter { it.key in keys && !it.active }
+        thread(isDaemon = true) {
+            var deleted = 0
+            var failed = 0
+            for (t in rows) {
+                if (!t.incoming || t.text != null || t.uri == null || t.status != Transfer.Status.DONE) continue
+                val ok = runCatching { context.contentResolver.delete(Uri.parse(t.uri), null, null) >= 0 }.getOrDefault(false)
+                if (ok) deleted++ else failed++
+            }
+            ui {
+                val gone = rows.map { it.key }.toSet()
+                transfers.removeAll { it.key in gone }
+                saveHistory()
+                done(deleted, failed)
+            }
+        }
+    }
+
     /** A received file was opened: no more "New" on it. */
     fun markOpened(t: Transfer) {
         if (t.opened) return

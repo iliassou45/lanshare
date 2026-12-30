@@ -10,7 +10,9 @@ import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -565,6 +567,37 @@ private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) 
         confirmButton = { TextButton(onClick = { share.clearHistory(); clearing = false }) { Text("Clear") } },
         dismissButton = { TextButton(onClick = { clearing = false }) { Text("Cancel") } },
     )
+    // Selection: long-press a file (or tap its box), then Copy, Share or Delete the chosen ones
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    selected = selected.filter { k -> share.transfers.any { it.key == k } }.toSet()
+    val selecting = selected.isNotEmpty()
+    BackHandler(selecting) { selected = emptySet() }
+    val toggle: (Transfer) -> Unit = { t -> if (!t.active) selected = if (t.key in selected) selected - t.key else selected + t.key }
+    val tap: (Transfer) -> Unit = { t -> if (selecting) toggle(t) else open(t) }
+    var deleting by remember { mutableStateOf(false) }
+    val chosen = share.transfers.filter { it.key in selected }
+    if (deleting) {
+        val received = chosen.count { it.incoming && it.status == Transfer.Status.DONE }
+        val sent = chosen.size - received
+        AlertDialog(
+            onDismissRequest = { deleting = false },
+            title = { Text(if (chosen.size == 1) "Delete \"${chosen[0].name.substringAfterLast('/')}\"?" else "Delete ${chosen.size} files?") },
+            text = { Text(listOfNotNull(
+                if (received > 0) (if (sent > 0) "$received received: " else "") + "deleted from this phone." else null,
+                if (sent > 0) (if (received > 0) "$sent sent: " else "") + "only taken off this list. Your originals stay where they are." else null,
+            ).joinToString("\n")) },
+            confirmButton = { TextButton(onClick = {
+                deleting = false
+                share.deleteTransfers(selected) { del, failed ->
+                    android.widget.Toast.makeText(context,
+                        if (failed > 0) "$failed could not be deleted. Delete them in the Files app." else if (del > 0) "Deleted $del file${if (del == 1) "" else "s"}" else "Removed from the list",
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+                selected = emptySet()
+            }) { Text("Delete", color = MaterialTheme.colorScheme.error) } },
+            dismissButton = { TextButton(onClick = { deleting = false }) { Text("Cancel") } },
+        )
+    }
     val words = query.trim().split(" ").filter { it.isNotEmpty() }
     val found = share.transfers.filter { t ->
         when (filter) {
@@ -578,11 +611,22 @@ private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) 
             else -> true
         } && t.text == null && words.all { t.name.contains(it, ignoreCase = true) || t.other.contains(it, ignoreCase = true) || t.text?.contains(it, ignoreCase = true) == true }
     }
-    LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(modifier) {
+    if (selecting) SelectionBar(
+        count = selected.size,
+        allSelected = found.filter { !it.active }.all { it.key in selected },
+        onClose = { selected = emptySet() },
+        onAll = { val all = found.filter { !it.active }.map { it.key }.toSet(); selected = if (selected.containsAll(all)) emptySet() else all },
+        onCopy = { copyFiles(context, chosen) },
+        onShare = { shareFiles(context, chosen, share) },
+        onDelete = { deleting = true },
+    )
+    LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             HomeButton(goHome)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 PageTitle("Files", Modifier.weight(1f))
+                if (!selecting && found.any { !it.active }) TextButton(onClick = { selected = setOf(found.first { !it.active }.key) }) { Text("Select") }
                 if (share.transfers.any { !it.active }) TextButton(onClick = { clearing = true }) { Text("Clear history") }
             }
             SingleChoiceSegmentedButtonRow(Modifier.padding(top = 6.dp)) {
@@ -623,21 +667,74 @@ private fun HistoryScreen(share: LanShare, modifier: Modifier, open: (Transfer) 
             item(key = "day $day") { SectionTitle(day, Modifier.padding(top = 6.dp)) }
             if (grid) items(list.chunked(3), key = { "g " + it.first().key }) { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    row.forEach { t -> GridTile(t, Modifier.weight(1f), open) }
+                    row.forEach { t -> GridTile(t, Modifier.weight(1f), tap, if (selecting) t.key in selected else null) { toggle(t) } }
                     repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
-            else items(list, key = { it.key }) { TransferCard(it, tick, showDate = false, onOpen = open) }
+            else items(list, key = { it.key }) {
+                TransferCard(it, tick, showDate = false, selected = if (selecting) it.key in selected else null,
+                    onLongClick = { toggle(it) }, onOpen = tap)
+            }
         }
+    }
     }
 }
 
 @Composable
-private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, showDate: Boolean, isNew: Boolean = t.isNewFile, onOpen: (Transfer) -> Unit) {
+private fun SelectionBar(count: Int, allSelected: Boolean, onClose: () -> Unit, onAll: () -> Unit,
+                         onCopy: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onClose) { Icon(painterResource(R.drawable.ic_close), "Stop selecting") }
+            Text("$count selected", Modifier.weight(1f), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleMedium)
+            IconButton(onClick = onAll) { Icon(painterResource(R.drawable.ic_select_all), if (allSelected) "Select none" else "Select all") }
+            IconButton(onClick = onCopy) { Icon(painterResource(R.drawable.ic_copy), "Copy") }
+            IconButton(onClick = onShare) { Icon(painterResource(R.drawable.ic_share), "Share") }
+            IconButton(onClick = onDelete) { Icon(painterResource(R.drawable.ic_delete), "Delete", tint = MaterialTheme.colorScheme.error) }
+        }
+    }
+}
+
+private fun fileUris(list: List<Transfer>): ArrayList<Uri> =
+    ArrayList(list.filter { it.text == null && it.status == Transfer.Status.DONE }.mapNotNull { t -> t.uri?.let { Uri.parse(it) } })
+
+/** Put the chosen files on the clipboard, to paste in another app. */
+private fun copyFiles(context: android.content.Context, list: List<Transfer>) {
+    val uris = fileUris(list)
+    if (uris.isEmpty()) return android.widget.Toast.makeText(context, "Nothing to copy", android.widget.Toast.LENGTH_SHORT).show()
+    val clip = android.content.ClipData.newUri(context.contentResolver, "LanShare files", uris[0])
+    uris.drop(1).forEach { clip.addItem(android.content.ClipData.Item(it)) }
+    context.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(clip)
+    android.widget.Toast.makeText(context, "Copied ${uris.size} file${if (uris.size == 1) "" else "s"}. Paste in another app.", android.widget.Toast.LENGTH_SHORT).show()
+}
+
+/** Send the chosen files to another app (WhatsApp, Gmail, Drive...). */
+private fun shareFiles(context: android.content.Context, list: List<Transfer>, share: LanShare) {
+    val uris = fileUris(list)
+    if (uris.isEmpty()) return
+    val types = list.filter { it.uri != null }.map { share.mimeOf(it) }.distinct()
+    val type = types.singleOrNull() ?: types.map { it.substringBefore('/') }.distinct().singleOrNull()?.let { "$it/*" } ?: "*/*"
+    val intent = (if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
+                  else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris))
+        .setType(type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    intent.clipData = android.content.ClipData.newUri(context.contentResolver, "LanShare files", uris[0]).apply {
+        uris.drop(1).forEach { addItem(android.content.ClipData.Item(it)) }
+    }
+    runCatching { context.startActivity(Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        .onFailure { android.widget.Toast.makeText(context, "No app can take these files", android.widget.Toast.LENGTH_SHORT).show() }
+}
+
+@Composable
+private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, showDate: Boolean, isNew: Boolean = t.isNewFile,
+                         selected: Boolean? = null, onLongClick: (() -> Unit)? = null, onOpen: (Transfer) -> Unit) {
     val canOpen = (t.status == Transfer.Status.DONE && t.uri != null) || (t.text != null && !t.active)
     val failed = t.status == Transfer.Status.FAILED
-    Panel(Modifier.clip(cardShape).clickable(enabled = canOpen, onClickLabel = "Open") { onOpen(t) }) {
+    Panel(Modifier.clip(cardShape)
+        .combinedClickable(enabled = canOpen || (selected != null && !t.active) || (onLongClick != null && !t.active),
+            onClickLabel = if (selected != null) "Select" else "Open", onLongClick = onLongClick.takeIf { !t.active }) { onOpen(t) }
+        .then(if (selected == true) Modifier.background(MaterialTheme.colorScheme.primaryContainer) else Modifier)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (selected != null) { Checkbox(selected, onCheckedChange = null); Spacer(Modifier.width(10.dp)) }
             Thumbnail(t)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -659,7 +756,7 @@ private fun TransferCard(t: Transfer, @Suppress("UNUSED_PARAMETER") tick: Long, 
                 )
                 if (t.active) LinearProgressIndicator(progress = { t.fraction }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
             }
-            if (canOpen) Text("Open", Modifier.padding(start = 10.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            if (canOpen && selected == null) Text("Open", Modifier.padding(start = 10.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
         }
     }
 }
@@ -687,14 +784,23 @@ private fun Thumbnail(t: Transfer, modifier: Modifier = Modifier.size(48.dp), px
 
 /** Files in Grid view: a big picture for photos and videos, an icon for other files. */
 @Composable
-private fun GridTile(t: Transfer, modifier: Modifier, onOpen: (Transfer) -> Unit) {
+private fun GridTile(t: Transfer, modifier: Modifier, onOpen: (Transfer) -> Unit, selected: Boolean? = null, onLongClick: () -> Unit = {}) {
     val canOpen = t.status == Transfer.Status.DONE && t.uri != null
-    Column(modifier.clip(RoundedCornerShape(12.dp)).clickable(enabled = canOpen, onClickLabel = "Open") { onOpen(t) }) {
+    Column(modifier.clip(RoundedCornerShape(12.dp))
+        .combinedClickable(enabled = !t.active, onClickLabel = if (selected != null) "Select" else "Open", onLongClick = onLongClick) {
+            if (canOpen || selected != null) onOpen(t)
+        }
+        .then(if (selected == true) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp)) else Modifier)) {
         Box {
             Thumbnail(t, Modifier.fillMaxWidth().aspectRatio(1f), px = 400)
             if (iconFor(t.name) == R.drawable.ic_video && t.status == Transfer.Status.DONE)
                 Icon(painterResource(R.drawable.ic_video), null, Modifier.align(Alignment.BottomStart).padding(6.dp).size(18.dp), tint = Color.White)
             if (t.isNewFile) NewTag(Modifier.align(Alignment.TopStart).padding(6.dp))
+            if (selected != null) Box(Modifier.align(Alignment.TopEnd).padding(4.dp).size(26.dp)
+                .background(if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.35f), CircleShape)
+                .border(2.dp, Color.White, CircleShape), contentAlignment = Alignment.Center) {
+                if (selected) Icon(painterResource(R.drawable.ic_check), null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onPrimary)
+            }
             if (t.status == Transfer.Status.FAILED)
                 Text("Failed", Modifier.align(Alignment.TopStart).padding(6.dp).background(MaterialTheme.colorScheme.error, RoundedCornerShape(6.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.onError, style = MaterialTheme.typography.labelSmall)
