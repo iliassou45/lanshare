@@ -21,6 +21,7 @@ import platform
 import shutil
 import ssl
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -32,7 +33,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = "lanshare/1"
-VERSION = "1.7.1"            # bump with tools/release.py, which also writes update.json
+VERSION = "1.8.0"            # bump with tools/release.py, which also writes update.json
 UPDATE_REPO = "iliassou45/lanshare"
 UPDATE_BRANCH = "main"
 # Below 49152 on purpose: Windows (Hyper-V/WSL/Docker) reserves random port blocks above it.
@@ -220,6 +221,23 @@ def is_link(text):
 
 def set_clipboard(text):
     """Put text on the Windows clipboard. False if that is not possible (other systems, clipboard busy)."""
+    data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\0\0"
+    return _clipboard_put([(13, data)])                       # CF_UNICODETEXT
+
+
+def set_clipboard_files(paths):
+    """Put files on the Windows clipboard, as Explorer's Copy does: Ctrl+V pastes them in a folder,
+    a chat or a document. False if that is not possible."""
+    if not paths:
+        return False
+    names = "".join(os.path.normpath(p) + "\0" for p in paths) + "\0"
+    dropfiles = struct.pack("<IiiII", 20, 0, 0, 0, 1)          # DROPFILES: names follow, wide characters
+    return _clipboard_put([(15, dropfiles + names.encode("utf-16-le")),   # CF_HDROP
+                           ("Preferred DropEffect", struct.pack("<I", 1))])   # a copy, not a move
+
+
+def _clipboard_put(items):
+    """items: (format number or registered format name, bytes). Windows only."""
     if os.name != "nt":
         return False
     import ctypes
@@ -227,10 +245,10 @@ def set_clipboard(text):
     user, kernel = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
     user.OpenClipboard.argtypes, user.SetClipboardData.argtypes = [w.HWND], [w.UINT, w.HANDLE]
     user.SetClipboardData.restype = w.HANDLE
+    user.RegisterClipboardFormatW.argtypes, user.RegisterClipboardFormatW.restype = [w.LPCWSTR], w.UINT
     kernel.GlobalAlloc.argtypes, kernel.GlobalAlloc.restype = [w.UINT, ctypes.c_size_t], w.HGLOBAL
     kernel.GlobalLock.argtypes, kernel.GlobalLock.restype = [w.HGLOBAL], ctypes.c_void_p
     kernel.GlobalUnlock.argtypes, kernel.GlobalFree.argtypes = [w.HGLOBAL], [w.HGLOBAL]
-    data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\0\0"
     for _ in range(10):                        # another program may have it open for a moment
         if user.OpenClipboard(None):
             break
@@ -239,18 +257,46 @@ def set_clipboard(text):
         return False
     try:
         user.EmptyClipboard()
-        mem = kernel.GlobalAlloc(0x0002, len(data))           # GMEM_MOVEABLE
-        ptr = kernel.GlobalLock(mem) if mem else None
-        if not ptr:
-            return False
-        ctypes.memmove(ptr, data, len(data))
-        kernel.GlobalUnlock(mem)
-        if not user.SetClipboardData(13, mem):                 # CF_UNICODETEXT; Windows owns mem from here
-            kernel.GlobalFree(mem)
-            return False
+        for fmt, data in items:
+            if isinstance(fmt, str):
+                fmt = user.RegisterClipboardFormatW(fmt)
+            mem = kernel.GlobalAlloc(0x0042, len(data))       # GMEM_MOVEABLE | GMEM_ZEROINIT
+            ptr = kernel.GlobalLock(mem) if mem else None
+            if not ptr:
+                return False
+            ctypes.memmove(ptr, data, len(data))
+            kernel.GlobalUnlock(mem)
+            if not user.SetClipboardData(fmt, mem):           # Windows owns mem from here
+                kernel.GlobalFree(mem)
+                return False
         return True
     finally:
         user.CloseClipboard()
+
+
+def to_recycle_bin(path):
+    """Delete a file or folder into the Recycle Bin, so it can still be restored. Other systems: delete it."""
+    if os.name != "nt":
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+        return
+    import ctypes
+    from ctypes import wintypes as w
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _pack_ = 1 if ctypes.sizeof(ctypes.c_void_p) == 4 else 8   # shellapi.h packs it to 1 on 32-bit Windows
+        _fields_ = [("hwnd", w.HWND), ("wFunc", w.UINT), ("pFrom", w.LPCWSTR), ("pTo", w.LPCWSTR),
+                    ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", w.BOOL),
+                    ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", w.LPCWSTR)]
+    shell = ctypes.WinDLL("shell32")
+    shell.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
+    # FO_DELETE; FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    op = SHFILEOPSTRUCTW(None, 3, os.path.abspath(path) + "\0", None, 0x40 | 0x10 | 0x4 | 0x400, False, None, None)
+    err = shell.SHFileOperationW(ctypes.byref(op))
+    if err or op.fAnyOperationsAborted:
+        raise OSError(f"Windows could not delete it (code {err})")
 
 # ---- transfers that can continue after the connection drops
 # The sender gives every file a random id ("tid"). If the connection breaks, the receiver keeps the
@@ -361,14 +407,30 @@ def add_history(direction, name, size, other, path=None, folder=None, folder_pat
         flash_window()
 
 
+def same_row(e, r):
+    """e is r, or one more file of the folder that r's row stands for (see group_history). Hold LOCK."""
+    return e is r or bool(r["folder"] and e["folder"] == r["folder"] and e["dir"] == r["dir"] and
+                          (e["folder_path"] or e["batch"]) == (r["folder_path"] or r["batch"]))
+
+
 def mark_opened(r):
     """It was opened or shown: no more "New" on it (on every file of it, for a folder)."""
     with LOCK:
         for e in HISTORY:
-            if e is r or (r["folder"] and e["folder"] == r["folder"] and e["dir"] == r["dir"] and
-                          (e["folder_path"] or e["batch"]) == (r["folder_path"] or r["batch"])):
+            if same_row(e, r):
                 e["opened"] = True
     HISTORY_DIRTY.set()
+
+
+def history_rows(ids):
+    """The history entries the page's rows (by id) stand for, folder rows by their folder."""
+    ids = set(ids)
+    with LOCK:
+        return [e for e in HISTORY if e["id"] in ids]
+
+
+def row_path(r):
+    return r["folder_path"] if r["folder"] else r["path"]
 
 
 def flash_window():
@@ -1048,6 +1110,14 @@ class Handler(BaseHTTPRequestHandler):
                                               "size": f["size"]} for k, f in new]})
         if u.path == "/api/history/open":
             return self.open_history(q)
+        if u.path in ("/api/history/copy", "/api/history/delete"):    # selected rows on the Files page
+            length = min(int(self.headers.get("Content-Length") or 0), 1 << 20)
+            try:
+                ids = [i for i in json.loads(self.rfile.read(length) or b"{}").get("ids", []) if isinstance(i, str)]
+            except (ValueError, AttributeError):
+                return self.send_json({"error": "bad request"}, 400)
+            rows = history_rows(ids)
+            return self.copy_rows(rows) if u.path.endswith("copy") else self.delete_rows(rows, q.get("files") == "1")
         if u.path == "/api/history/clear":
             with LOCK:
                 HISTORY.clear()
@@ -1610,6 +1680,38 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ConnectionError):
             self.close_connection = True
 
+    def copy_rows(self, rows):
+        """Copy the files (and folders) of the selected rows, ready to paste with Ctrl+V."""
+        paths = list(dict.fromkeys(p for p in (row_path(r) for r in rows) if p and os.path.exists(p)))
+        if not paths:
+            return self.send_json({"error": "Those files are no longer there. They may have been moved or deleted."}, 404)
+        if os.name != "nt":
+            return self.send_json({"error": "Copying files works on Windows only."}, 400)
+        if not set_clipboard_files(paths):
+            return self.send_json({"error": "The clipboard is busy. Try again."}, 409)
+        self.send_json({"ok": True, "copied": len(paths), "missing": len(rows) - len(paths)})
+
+    def delete_rows(self, rows, files):
+        """Take the selected rows off the list. With files=1, received files also go to the Recycle Bin;
+        sent files are never touched: they are the originals."""
+        deleted, failed = 0, []
+        if files:
+            for r in rows:
+                p = row_path(r)
+                if r["dir"] != "in" or not p or not os.path.exists(p):
+                    continue
+                if os.path.realpath(p) == os.path.realpath(STATE["dir"]):    # never the whole received folder
+                    continue
+                try:
+                    to_recycle_bin(p)
+                    deleted += 1
+                except OSError as e:
+                    failed.append(f"{r['folder'] or r['name']}: {e}")
+        with LOCK:
+            HISTORY[:] = [e for e in HISTORY if not any(same_row(e, r) for r in rows)]
+        HISTORY_DIRTY.set()
+        self.send_json({"ok": not failed, "removed": len(rows), "deleted": deleted, "failed": failed[:5]})
+
     def open_history(self, q):
         """Open or show something from the history list (only what is in the list, by its id)."""
         with LOCK:
@@ -1939,6 +2041,17 @@ textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,va
 .conv .avatar{width:38px;height:38px;position:relative}.conv .online{position:absolute;right:-2px;bottom:-2px;border:2px solid var(--panel);box-shadow:none;width:11px;height:11px}
 .conv .pinfo span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .conv .badge{margin-left:0}
+#selbar{display:none;position:sticky;top:0;z-index:5;align-items:center;gap:8px;padding:8px 10px;margin:4px 0 8px;border-radius:12px;background:var(--acc-soft);border:1px solid var(--acc)}
+#selbar.on{display:flex}#selbar .sp{flex:1}#selbar b{font-size:14px;color:var(--ink)}
+.bbtn.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}.bbtn.danger:hover{background:var(--bad);color:#fff}
+.ck{flex:none;width:20px;height:20px;border-radius:6px;border:2px solid var(--mute);background:var(--panel);display:grid;place-items:center;cursor:pointer;opacity:0;transition:opacity .12s}
+.ck svg{width:13px;height:13px;stroke:#fff;stroke-width:3.2;fill:none;display:none}
+.ck.on{background:var(--acc);border-color:var(--acc)}.ck.on svg{display:block}
+.hrow:hover .ck,.gtile:hover .ck,.selmode .ck{opacity:1}
+.selmode .hrow,.selmode .gth{cursor:pointer}.selmode .hact,.selmode .gact{visibility:hidden}
+.hrow.sel{background:color-mix(in srgb,var(--acc) 12%,transparent)}
+.gtile>.ck{position:absolute;top:8px;right:8px;z-index:3;box-shadow:0 1px 4px rgba(0,0,0,.3)}
+.gtile.sel{border-color:var(--acc);box-shadow:0 0 0 2px var(--acc)}
 .newtag,.hmain .newtag{display:inline-block;background:#ef4444;color:#fff;border-radius:9px;font-size:10px;font-weight:700;letter-spacing:.04em;padding:0 7px;line-height:17px;margin-right:6px;vertical-align:1px;text-transform:uppercase;flex:none}
 .gtile{position:relative}.gtile>.newtag{position:absolute;top:8px;left:8px;z-index:2;box-shadow:0 1px 4px rgba(0,0,0,.3)}
 .chat{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--bg)}
@@ -2030,6 +2143,9 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
 <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
 <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></symbol>
 <symbol id="i-text" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m8 12 3 3 5-6"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+<symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></symbol>
 <symbol id="i-power" viewBox="0 0 24 24"><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><path d="M12 2v10"/></symbol>
 </defs></svg>
 <aside id="side">
@@ -2094,8 +2210,12 @@ html[data-theme=dark] .seg button.on{background:var(--line)}
   <div class="row" style="justify-content:space-between;margin-bottom:6px">
    <div class="chips" id="chips"></div>
    <div class="seg" id="fview"><button data-f="list" onclick="setFView('list')" title="List"><svg class="i" style="width:16px;height:16px"><use href="#i-list"/></svg>List</button><button data-f="grid" onclick="setFView('grid')" title="Grid"><svg class="i" style="width:16px;height:16px"><use href="#i-grid"/></svg>Grid</button></div>
-   <div class="row"><button class="bbtn" onclick="post('/api/open-folder')"><svg class="i" style="width:15px;height:15px"><use href="#i-folder"/></svg>Open received folder</button><button class="bbtn" id="hclear" onclick="clearHistory()">Clear history</button></div>
+   <div class="row"><button class="bbtn" id="selbtn" onclick="startSel()"><svg class="i" style="width:15px;height:15px"><use href="#i-check"/></svg>Select</button><button class="bbtn" onclick="post('/api/open-folder')"><svg class="i" style="width:15px;height:15px"><use href="#i-folder"/></svg>Open received folder</button><button class="bbtn" id="hclear" onclick="clearHistory()">Clear history</button></div>
   </div>
+  <div id="selbar"><b id="selcount">0 selected</b><button class="bbtn" id="selall" onclick="selAll()">Select all</button><span class="sp"></span>
+   <button class="bbtn" id="selcopy" onclick="copySel()" title="Ctrl+C"><svg class="i" style="width:15px;height:15px"><use href="#i-copy"/></svg>Copy</button>
+   <button class="bbtn danger" id="seldel" onclick="deleteSel()" title="Delete key"><svg class="i" style="width:15px;height:15px"><use href="#i-trash"/></svg>Delete</button>
+   <button class="bbtn" onclick="endSel()">Done</button></div>
   <div id="received"></div>
  </div></div></section>
 
@@ -2185,7 +2305,34 @@ function histRow(r,w){const b=(how,t)=>`<button class="bbtn" onclick="openItem('
  if(r.text!=null){const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
   return `<div class="hrow">${ftile(r)}<div class="hmain" style="cursor:pointer" onclick="viewText('${r.id}')"><b title="${esc(r.text.slice(0,400))}">${hl(r.name,w)}</b><span>${dir} · ${isLink(r.text)?'link':'text'} · ${when(r.time)}</span></div><div class="hact"><button class="bbtn" onclick="viewText('${r.id}')">View</button><button class="bbtn" onclick="copyHist('${r.id}')">Copy</button></div></div>`}
  const dir=r.dir==='in'?`<svg class="i dirin" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-in"/></svg> from ${hl(r.other,w)}`:`<svg class="i dirout" style="width:13px;height:13px;vertical-align:-2px"><use href="#i-out"/></svg> to ${hl(r.other,w)}`;
- return `<div class="hrow">${r.media?thumb(r,'rthumb'):ftile(r)}<div class="hmain"><b title="${esc(r.name)}">${r.new?'<span class="newtag">New</span>':''}${hl(r.name,w)}</b><span>${dir} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} · ${when(r.time)}</span></div><div class="hact">${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div></div>`}
+ return `<div class="hrow ${selIds.has(r.id)?'sel':''}" onclick="if(selMode)tapSel('${r.id}',event)"><span class="ck ${selIds.has(r.id)?'on':''}" onclick="event.stopPropagation();tapSel('${r.id}',event)"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>${r.media?thumb(r,'rthumb'):ftile(r)}<div class="hmain"><b title="${esc(r.name)}">${r.new?'<span class="newtag">New</span>':''}${hl(r.name,w)}</b><span>${dir} · ${r.folder?r.count+' file'+(r.count===1?'':'s')+' · ':''}${fmt(r.size)} · ${when(r.time)}</span></div><div class="hact">${r.can_open?b('open','Open'):''}${r.can_show&&!r.folder?b('show','Show in folder'):''}</div></div>`}
+// Files page: select rows (click the box, Shift+click for a range, Ctrl+A), then Copy or Delete them
+let selMode=false,selIds=new Set(),selLast=null,shownRows=[];
+function startSel(){selMode=true;renderHistory()}
+function endSel(){selMode=false;selIds.clear();selLast=null;renderHistory()}
+function tapSel(id,e){selMode=true;
+ if(e&&e.shiftKey&&selLast&&shownRows.includes(selLast)){const a=shownRows.indexOf(selLast),b=shownRows.indexOf(id);for(const x of shownRows.slice(Math.min(a,b),Math.max(a,b)+1))selIds.add(x)}
+ else if(selIds.has(id))selIds.delete(id);else selIds.add(id);
+ selLast=id;renderHistory()}
+function selAll(){const all=shownRows.length&&shownRows.every(id=>selIds.has(id));selMode=true;if(all)selIds.clear();else shownRows.forEach(id=>selIds.add(id));renderHistory()}
+async function selPost(u){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[...selIds]})});let j={};try{j=await r.json()}catch(e){}return [r.ok,j]}
+async function copySel(){if(!selIds.size)return;const [ok,j]=await selPost('/api/history/copy');
+ if(!ok)return toast(j.error||'Could not copy.',true);toast(`Copied ${j.copied} item${j.copied===1?'':'s'}. Paste with Ctrl+V in a folder, a chat or a document.`+(j.missing?` ${j.missing} could not be found.`:''))}
+async function deleteSel(){const rows=hist.filter(r=>selIds.has(r.id));if(!rows.length)return;
+ const n=rows.length,inc=rows.filter(r=>r.dir==='in').length,sent=n-inc;
+ const what=n===1?'“'+rows[0].name+'”':n+' items';
+ const txt=(inc?(inc===n?'':`${inc} received: `)+'the file'+(inc===1?' goes':'s go')+' to the Recycle Bin, so you can still restore '+(inc===1?'it':'them')+'. ':'')+(sent?(sent===n?'':`${sent} sent: `)+'only taken off this list; your original'+(sent===1?' stays':'s stay')+' where '+(sent===1?'it is':'they are')+'.':'');
+ if(!await dialog('Delete '+what+'?',txt,'Delete',true))return;
+ const [ok,j]=await selPost('/api/history/delete?files=1');
+ if(j.failed&&j.failed.length)toast('Some could not be deleted: '+j.failed.join('; '),true);else if(!ok)return toast(j.error||'Could not delete.',true);
+ else toast(j.deleted?`Deleted ${j.deleted} file${j.deleted===1?'':'s'} to the Recycle Bin.`:`Removed ${j.removed} from the list.`);
+ selIds.clear();selMode=false;refresh()}
+document.addEventListener('keydown',e=>{if(view!=='history'||$('dlg').classList.contains('on')||/INPUT|TEXTAREA/.test(document.activeElement.tagName))return;
+ const k=e.key.toLowerCase(),mod=e.ctrlKey||e.metaKey;
+ if(mod&&k==='a'){e.preventDefault();selMode=true;shownRows.forEach(id=>selIds.add(id));renderHistory()}
+ else if(mod&&k==='c'&&selIds.size){e.preventDefault();copySel()}
+ else if(e.key==='Delete'&&selIds.size){e.preventDefault();deleteSel()}
+ else if(e.key==='Escape'&&selMode)endSel()});
 // Files page: a list, or a grid with big pictures for photos and videos
 let fview=localStorage.getItem('fview')||'list';
 function setFView(v){fview=v;localStorage.setItem('fview',v);renderHistory()}
@@ -2194,13 +2341,17 @@ function thumb(r,cls){const u='/api/file?id='+r.id;
  if(r.media==='video')return `<div class="${cls}"><video preload="metadata" muted src="${u}#t=0.5"></video><span class="play">▶</span></div>`;
  return ftile(r)}
 function gridTile(r,w){const act=r.can_open?`openItem('${r.id}','open')`:r.can_show?`openItem('${r.id}','show')`:'';
- return `<div class="gtile" title="${esc(r.name)}">${r.new?'<span class="newtag">New</span>':''}<div class="gth" ${act?`onclick="${act}"`:''}>${r.media?thumb(r,'gimg'):`<div class="gicon">${ftile(r)}</div>`}</div>
+ return `<div class="gtile ${selIds.has(r.id)?'sel':''}" title="${esc(r.name)}">${r.new?'<span class="newtag">New</span>':''}<span class="ck ${selIds.has(r.id)?'on':''}" onclick="event.stopPropagation();tapSel('${r.id}',event)"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span><div class="gth" onclick="if(selMode)tapSel('${r.id}',event);else{${act}}">${r.media?thumb(r,'gimg'):`<div class="gicon">${ftile(r)}</div>`}</div>
   <div class="gmeta"><b>${hl(r.name,w)}</b><span>${r.dir==='in'?'from':'to'} ${hl(r.other,w)} · ${r.folder?r.count+' files · ':''}${fmt(r.size)}</span>
   <div class="gact">${r.can_open?`<button class="bbtn" onclick="openItem('${r.id}','open')">Open</button>`:''}${r.can_show&&!r.folder?`<button class="bbtn" onclick="openItem('${r.id}','show')">Show in folder</button>`:''}</div></div></div>`}
 function renderHistory(){const w=qWords();
  for(const b of document.querySelectorAll('#fview button'))b.classList.toggle('on',b.dataset.f===fview);
  setH('chips',CHIPS.map(([k,l])=>`<button class="chip bbtn ${hfilter===k?'on':''}" onclick="setFilter('${k}')">${l}</button>`).join(''));
  const list=hist.filter(r=>r.text==null&&(hfilter==='all'||(hfilter==='in'||hfilter==='out'?r.dir===hfilter:kindOf(r)===hfilter))&&matches(r.name+' '+r.other+' '+(r.text||''),w));
+ shownRows=list.map(r=>r.id);for(const id of [...selIds])if(!hist.some(r=>r.id===id))selIds.delete(id);
+ $('received').classList.toggle('selmode',selMode);$('selbar').classList.toggle('on',selMode);$('selbtn').style.display=selMode||!list.length?'none':'';
+ $('selcount').textContent=selIds.size+' selected';$('selcopy').disabled=$('seldel').disabled=!selIds.size;
+ $('selall').textContent=list.length&&list.every(r=>selIds.has(r.id))?'Select none':'Select all';
  let out='',day=null;for(const r of list){const d=dayOf(r.time);if(d!==day){if(fview==='grid'&&day)out+='</div>';day=d;out+=`<div class="hday">${d}</div>`+(fview==='grid'?'<div class="fgrid">':'')}out+=fview==='grid'?gridTile(r,w):histRow(r,w)}
  if(fview==='grid'&&day)out+='</div>';
  setH('received',out||(hist.length?`<div class="empty"><div class="ic"><svg class="i"><use href="#i-search"/></svg></div>Nothing matches${w.length?' “'+esc($('q').value.trim())+'”':''}.</div>`

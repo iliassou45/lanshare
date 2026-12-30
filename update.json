@@ -1,11 +1,11 @@
 {
-  "version": "1.7.1",
-  "notes": "A red New mark on files and messages you haven't opened yet.",
+  "version": "1.8.0",
+  "notes": "Select files on the Files page to copy them (paste anywhere with Ctrl+V) or delete them to the Recycle Bin.",
   "files": {
     "lanshare.py": {
       "path": "lanshare.py",
-      "sha256": "136b581536691f802ed906b2f19fc93dbe5b6edf257f93848d047f5a7b3df0c5",
-      "size": 169161
+      "sha256": "21711a51608f4a64f01e22f72e139d7e08efba260d18299b7abcd4be6cc54658",
+      "size": 180240
     },
     "lanshare.ico": {
       "path": "icon/lanshare.ico",

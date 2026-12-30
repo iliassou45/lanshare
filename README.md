@@ -28,6 +28,7 @@ Open LanShare on both devices, on the same Wi-Fi. After that, both the laptop an
 
 ## What it can do
 - Files and whole folders, with their subfolders.
+- **Select, copy, delete** (laptop 1.8.0): on the Files page, tick files (Shift+click for a range, Ctrl+A for all), then Copy puts them on the clipboard to paste anywhere with Ctrl+V, and Delete sends received files to the Recycle Bin. Sent files only leave the list; the originals are never touched.
 - **Messages**: a chat with each of your devices (the Messages page on the laptop, the Messages tab on the phone). Send text and links; tap or click a message to copy it, links open in the browser. A message from a trusted device is also put on the clipboard right away, ready to paste. Needs laptop 1.6.0 or phone 1.8.0 on both sides.
 - **Share from any phone app**: in Gallery, WhatsApp, Chrome and so on, tap Share, then LanShare, then the device.
 - If the Wi-Fi drops, it continues by itself where it stopped. **Cancel** stops a transfer, **Try again** restarts a failed one.
